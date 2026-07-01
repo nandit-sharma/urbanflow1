@@ -85,6 +85,19 @@ rotationAngle = 3
 gap = 15    # stopping gap
 gap2 = 15   # moving gap
 
+# --- Emergency vehicle preemption state ---
+preemptFlag = False        # True while an emergency vehicle is waiting for a green
+preemptDirection = None    # direction_number that needs to be preempted to green
+preemptLock = threading.Lock()
+emergencyVehicles = []     # keep references to active emergency vehicles for drawing
+emergencySpawnInterval = 30    # seconds between emergency vehicle spawns
+emergencyGreenTime = 15        # seconds of green given to an emergency lane
+shortYellowOnPreempt = 2        # seconds of yellow shown before an emergency preempt cutover
+
+# Coordinates for the "vehicles waiting / detected" counts (per direction), shown
+# just above the existing "vehicles passed" counts
+waitingCountCoods = [(480,190),(880,190),(880,590),(480,590)]
+
 pygame.init()
 simulation = pygame.sprite.Group()
 
@@ -99,7 +112,7 @@ class TrafficSignal:
         self.totalGreenTime = 0
         
 class Vehicle(pygame.sprite.Sprite):
-    def __init__(self, lane, vehicleClass, direction_number, direction, will_turn):
+    def __init__(self, lane, vehicleClass, direction_number, direction, will_turn, is_emergency=False):
         pygame.sprite.Sprite.__init__(self)
         self.lane = lane
         self.vehicleClass = vehicleClass
@@ -112,6 +125,7 @@ class Vehicle(pygame.sprite.Sprite):
         self.willTurn = will_turn
         self.turned = 0
         self.rotateAngle = 0
+        self.isEmergency = is_emergency
         vehicles[direction][lane].append(self)
         # self.stop = stops[direction][lane]
         self.index = len(vehicles[direction][lane]) - 1
@@ -323,8 +337,12 @@ def setTime():
     signals[(currentGreen+1)%(noOfSignals)].green = greenTime
    
 def repeat():
-    global currentGreen, currentYellow, nextGreen
+    global currentGreen, currentYellow, nextGreen, preemptFlag, preemptDirection
+
     while(signals[currentGreen].green>0):   # while the timer of current green signal is not zero
+        # If an emergency vehicle is waiting on a different lane, cut this green short
+        if preemptFlag and preemptDirection != currentGreen:
+            break
         printStatus()
         updateValues()
         if(signals[(currentGreen+1)%(noOfSignals)].red==detectionTime):    # set time of next green signal 
@@ -333,6 +351,9 @@ def repeat():
             thread.start()
             # setTime()
         time.sleep(1)
+
+    isPreempting = preemptFlag and preemptDirection != currentGreen
+
     currentYellow = 1   # set yellow signal on
     vehicleCountTexts[currentGreen] = "0"
     # reset stop coordinates of lanes and vehicles 
@@ -340,6 +361,12 @@ def repeat():
         stops[directionNumbers[currentGreen]][i] = defaultStop[directionNumbers[currentGreen]]
         for vehicle in vehicles[directionNumbers[currentGreen]][i]:
             vehicle.stop = defaultStop[directionNumbers[currentGreen]]
+
+    # Shorten the yellow phase when an emergency vehicle is waiting, so the
+    # preempted lane clears out and hands over to the emergency lane fast
+    if isPreempting:
+        signals[currentGreen].yellow = min(signals[currentGreen].yellow, shortYellowOnPreempt)
+
     while(signals[currentGreen].yellow>0):  # while the timer of current yellow signal is not zero
         printStatus()
         updateValues()
@@ -350,11 +377,43 @@ def repeat():
     signals[currentGreen].green = defaultGreen
     signals[currentGreen].yellow = defaultYellow
     signals[currentGreen].red = defaultRed
-       
-    currentGreen = nextGreen # set next signal as green signal
+
+    with preemptLock:
+        if preemptFlag:
+            # Hand the green straight to the emergency lane, skipping its red wait entirely
+            currentGreen = preemptDirection
+            signals[currentGreen].green = emergencyGreenTime
+            signals[currentGreen].red = 0
+            preemptFlag = False
+            preemptDirection = None
+        else:
+            currentGreen = nextGreen # set next signal as green signal
+
     nextGreen = (currentGreen+1)%noOfSignals    # set next green signal
     signals[nextGreen].red = signals[currentGreen].yellow+signals[currentGreen].green    # set the red time of next to next signal as (yellow time + green time) of next signal
     repeat()     
+
+# Spawns one emergency vehicle every `emergencySpawnInterval` seconds from a
+# random direction/lane, and immediately requests a signal preemption so that
+# lane gets green as fast as the simulation loop allows.
+def generateEmergencyVehicles():
+    while(True):
+        time.sleep(emergencySpawnInterval)
+        direction_number = random.randint(0, noOfSignals-1)
+        lane_number = random.randint(1, 2)   # spawn in a car/through lane, not the bike lane
+        ev = Vehicle(lane_number, 'car', direction_number, directionNumbers[direction_number], 0, is_emergency=True)
+        emergencyVehicles.append(ev)
+        requestEmergencyPreempt(direction_number)
+
+# Requests that `direction_number` be given the next green as soon as possible
+def requestEmergencyPreempt(direction_number):
+    global preemptFlag, preemptDirection
+    with preemptLock:
+        # Only raise a request if that lane isn't already the active green
+        if not (direction_number == currentGreen and currentYellow == 0):
+            preemptFlag = True
+            preemptDirection = direction_number
+    print("EMERGENCY VEHICLE detected on", directionNumbers[direction_number], "- requesting priority green")
 
 # Print the signal timers on cmd
 def printStatus():                                                                                           
@@ -460,6 +519,14 @@ class Main:
     thread3.daemon = True
     thread3.start()
 
+    thread5 = threading.Thread(name="generateEmergencyVehicles",target=generateEmergencyVehicles, args=())    # Emergency vehicle spawner
+    thread5.daemon = True
+    thread5.start()
+
+    smallFont = pygame.font.Font(None, 22)
+    alertFont = pygame.font.Font(None, 36)
+    red = (220, 20, 20)
+
     while True:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -499,16 +566,36 @@ class Main:
             vehicleCountTexts[i] = font.render(str(displayText), True, black, white)
             screen.blit(vehicleCountTexts[i],vehicleCountCoods[i])
 
+            # No. of vehicles currently detected/waiting (not yet crossed) in this lane
+            waitingCount = 0
+            for laneIdx in range(0,3):
+                for v in vehicles[directionNumbers[i]][laneIdx]:
+                    if v.crossed == 0:
+                        waitingCount += 1
+            waitingLabel = smallFont.render("Detected: " + str(waitingCount), True, black, white)
+            screen.blit(waitingLabel, waitingCountCoods[i])
+
         timeElapsedText = font.render(("Time Elapsed: "+str(timeElapsed)), True, black, white)
         screen.blit(timeElapsedText,(1100,50))
+
+        # Emergency vehicle banner
+        if preemptFlag or (currentYellow == 0 and any(v.isEmergency and v.crossed == 0 for v in simulation)):
+            if preemptFlag and preemptDirection is not None:
+                bannerText = "EMERGENCY VEHICLE -> " + directionNumbers[preemptDirection].upper() + " requesting priority"
+            else:
+                bannerText = "EMERGENCY VEHICLE CROSSING"
+            banner = alertFont.render(bannerText, True, white, red)
+            screen.blit(banner, (300, 10))
 
         # display the vehicles
         for vehicle in simulation:  
             screen.blit(vehicle.currentImage, [vehicle.x, vehicle.y])
+            if vehicle.isEmergency:
+                # Draw a red outline box around emergency vehicles so they're easy to spot
+                rect = vehicle.currentImage.get_rect(topleft=(vehicle.x, vehicle.y))
+                pygame.draw.rect(screen, red, rect, 3)
             # vehicle.render(screen)
             vehicle.move()
         pygame.display.update()
 
 Main()
-
-  
