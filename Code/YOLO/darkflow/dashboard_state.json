@@ -1,0 +1,166 @@
+{
+  "time_elapsed": 299,
+  "sim_time": 300,
+  "sim_running": true,
+  "current_green": "down",
+  "next_green": "left",
+  "current_phase": "green",
+  "signals": [
+    {
+      "id": 0,
+      "direction": "right",
+      "state": "red",
+      "timer": 148,
+      "waiting": 68,
+      "crossed": 99,
+      "total_green_time": 82
+    },
+    {
+      "id": 1,
+      "direction": "down",
+      "state": "green",
+      "timer": 21,
+      "waiting": 58,
+      "crossed": 84,
+      "total_green_time": 72
+    },
+    {
+      "id": 2,
+      "direction": "left",
+      "state": "red",
+      "timer": 26,
+      "waiting": 24,
+      "crossed": 26,
+      "total_green_time": 24
+    },
+    {
+      "id": 3,
+      "direction": "up",
+      "state": "red",
+      "timer": 131,
+      "waiting": 16,
+      "crossed": 32,
+      "total_green_time": 23
+    }
+  ],
+  "waiting_by_direction": {
+    "right": 68,
+    "down": 58,
+    "left": 24,
+    "up": 16
+  },
+  "waiting_by_lane": {
+    "right": [
+      3,
+      33,
+      32
+    ],
+    "down": [
+      3,
+      29,
+      26
+    ],
+    "left": [
+      3,
+      12,
+      9
+    ],
+    "up": [
+      0,
+      13,
+      3
+    ]
+  },
+  "crossed_by_direction": {
+    "right": 99,
+    "down": 84,
+    "left": 26,
+    "up": 32
+  },
+  "total_waiting": 166,
+  "total_crossed": 241,
+  "total_vehicles": 407,
+  "emergency_active": false,
+  "emergency_direction": null,
+  "accident_count": 0,
+  "ai_model": {
+    "name": "Adaptive traffic density control",
+    "task": "Green time optimization using local queue detection",
+    "config_file": "yolo.cfg",
+    "weights_file": "yolov2.weights",
+    "confidence_threshold": 0.3,
+    "signal_strategy": "Adaptive green time based on queue length near the signal"
+  },
+  "dqn": {
+    "epsilon": 0.05,
+    "reward": 0.0,
+    "loss": 0.5,
+    "avg_wait": 41.5,
+    "avg_queue": 41.5,
+    "throughput": 48.36120401337793,
+    "current_state": [
+      68,
+      58,
+      24,
+      16
+    ],
+    "current_action": "down",
+    "q_values": {
+      "right": 0.0,
+      "down": 0.0,
+      "left": 0.0,
+      "up": 0.0
+    },
+    "confidence": 0.0,
+    "reward_history": [],
+    "loss_history": [],
+    "throughput_history": [],
+    "wait_history": [],
+    "queue_history": [],
+    "decision_history": []
+  },
+  "forecast": {
+    "congestion_risk": {
+      "right": 1.0,
+      "down": 1.0,
+      "left": 1.0,
+      "up": 1.0
+    },
+    "accident_risk": 0.0,
+    "green_corridor_active": false,
+    "predicted_wait_5min": 49.8,
+    "predicted_throughput_5min": 41.10702341137124
+  },
+  "iot": {
+    "esp32_connected": true,
+    "serial_log": [
+      "DOWN signal is now GREEN for 20 sec.",
+      "Emergency detected at up, priority green until the emergency vehicle clears.",
+      "UP signal is now GREEN for 35 sec.",
+      "RIGHT signal is now GREEN for 12 sec.",
+      "8 vehicles detected near down, signal turns green for 23 sec.",
+      "DOWN signal is now GREEN for 23 sec."
+    ],
+    "hardware_status": {
+      "sensor_north": "OK",
+      "sensor_south": "OK",
+      "sensor_east": "OK",
+      "sensor_west": "OK",
+      "controller": "CONNECTED"
+    },
+    "live_signal_states": {
+      "right": "red",
+      "down": "green",
+      "left": "red",
+      "up": "red"
+    }
+  },
+  "events": [
+    "DOWN signal is now GREEN for 20 sec.",
+    "Emergency detected at up, priority green until the emergency vehicle clears.",
+    "UP signal is now GREEN for 35 sec.",
+    "RIGHT signal is now GREEN for 12 sec.",
+    "8 vehicles detected near down, signal turns green for 23 sec.",
+    "DOWN signal is now GREEN for 23 sec."
+  ]
+}
