@@ -1,0 +1,32 @@
+{
+  "time_elapsed": 0,
+  "sim_time": 300,
+  "sim_running": false,
+  "signals": [],
+  "waiting_by_direction": {
+    "right": 0,
+    "down": 0,
+    "left": 0,
+    "up": 0
+  },
+  "crossed_by_direction": {
+    "right": 0,
+    "down": 0,
+    "left": 0,
+    "up": 0
+  },
+  "total_waiting": 0,
+  "total_crossed": 0,
+  "total_vehicles": 0,
+  "emergency_active": false,
+  "accident_active": false,
+  "accident_count": 0,
+  "dqn": {
+    "decision_history": []
+  },
+  "forecast": {},
+  "iot": {
+    "esp32_connected": false,
+    "serial_log": []
+  }
+}

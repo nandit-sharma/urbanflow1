@@ -1,11 +1,17 @@
-# LAG
-# NO. OF VEHICLES IN SIGNAL CLASS
-# stops not used
-# DISTRIBUTION
-# BUS TOUCHING ON TURNS
-# Distribution using python class
+"""
+UrbanFlow AI — Adaptive Traffic Signal Simulation
+==================================================
+Key features:
+  * Adaptive green time based on YOLO-detected vehicle queue length
+  * Ambulance (drawn programmatically) spawns every 90 s
+      – Pre-empts the signal to give it immediate green
+      – After it crosses, if waiting vehicles > 20 the next green is extended to 30 s
+  * Accident every 120 s — shows 2 vehicles colliding with spark debris,
+    plays an alarm sound, and sends an alert to the dashboard for 15 s
+  * Live sidebar shows per-lane counts, signal state, emergency/accident status
+  * Writes dashboard_state.json every second for Streamlit dashboard
+"""
 
-# *** IMAGE XY COOD IS TOP LEFT
 import random
 import math
 import time
@@ -13,141 +19,235 @@ import threading
 import collections
 import argparse
 import json
-from pathlib import Path
-# from vehicle_detection import detection
-import pygame
-import sys
+import struct
+import wave
 import os
+import sys
+from pathlib import Path
 
-# options={
-#    'model':'./cfg/yolo.cfg',     #specifying the path of model
-#    'load':'./bin/yolov2.weights',   #weights
-#    'threshold':0.3     #minimum confidence factor to create a box, greater than 0.3 good
-# }
+import pygame
 
-# tfnet=TFNet(options)    #READ ABOUT TFNET
-
-# Default values of signal times
-defaultRed = 150
-defaultYellow = 5
-defaultGreen = 12
+# ─────────────────────────────────────────────────────────────────────────────
+# Constants / tunables
+# ─────────────────────────────────────────────────────────────────────────────
+defaultRed     = 150
+defaultYellow  = 5
+defaultGreen   = 12
 defaultMinimum = 8
 defaultMaximum = 35
 
-# Green time scales with how many vehicles are detected waiting in the lane:
-# fewer than lowVehicleThreshold  -> lowGreenTime (short green, not much traffic)
-# more than highVehicleThreshold  -> highGreenTime (long green, heavy traffic)
-# counts in between are scaled linearly
-lowVehicleThreshold = 2
+# Adaptive green thresholds
+lowVehicleThreshold  = 2
 highVehicleThreshold = 10
-lowGreenTime = 8
-highGreenTime = 28
+lowGreenTime         = 8
+highGreenTime        = 28
 
-signals = []
+# If waiting vehicles > this after ambulance clears, extend green to 30 s
+POST_AMBULANCE_QUEUE_THRESHOLD = 20
+POST_AMBULANCE_EXTENDED_GREEN  = 30
+
 noOfSignals = 4
-simTime = 300       # change this to change time of simulation
+simTime     = 300   # total simulation seconds (increase as desired)
 timeElapsed = 0
 
-currentGreen = 0   # Indicates which signal is green
-nextGreen = (currentGreen+1)%noOfSignals
-currentYellow = 0   # Indicates whether yellow signal is on or off 
+signals    = []
+currentGreen  = 0
+nextGreen     = (currentGreen + 1) % noOfSignals
+currentYellow = 0
 
-# Average times for vehicles to pass the intersection
-carTime = 2
-bikeTime = 1
-rickshawTime = 2.25 
-busTime = 2.5
-truckTime = 2.5
+carTime      = 2
+bikeTime     = 1
+rickshawTime = 2.25
+busTime      = 2.5
+truckTime    = 2.5
 
-# Count of cars at a traffic signal
-noOfCars = 0
-noOfBikes = 0
-noOfBuses =0
-noOfTrucks = 0
+noOfCars      = 0
+noOfBikes     = 0
+noOfBuses     = 0
+noOfTrucks    = 0
 noOfRickshaws = 0
-noOfLanes = 2
+noOfLanes     = 2
 
-# Red signal time at which cars will be detected at a signal
 detectionTime = 5
 
-speeds = {'car':2.25, 'bus':1.8, 'truck':1.8, 'rickshaw':2, 'bike':2.5}  # average speeds of vehicles
+speeds = {'car': 2.25, 'bus': 1.8, 'truck': 1.8, 'rickshaw': 2, 'bike': 2.5, 'ambulance': 3.0}
 
-# Coordinates of start
-x = {'right':[0,0,0], 'down':[755,727,697], 'left':[1400,1400,1400], 'up':[602,627,657]}    
-y = {'right':[348,370,398], 'down':[0,0,0], 'left':[498,466,436], 'up':[800,800,800]}
+# Starting coordinates (x for right/left, y for down/up)
+x = {'right': [0, 0, 0],           'down':  [755, 727, 697],
+     'left':  [1400, 1400, 1400],  'up':    [602, 627, 657]}
+y = {'right': [348, 370, 398],     'down':  [0, 0, 0],
+     'left':  [498, 466, 436],     'up':    [800, 800, 800]}
 
-vehicles = {'right': {0:[], 1:[], 2:[], 'crossed':0}, 'down': {0:[], 1:[], 2:[], 'crossed':0}, 'left': {0:[], 1:[], 2:[], 'crossed':0}, 'up': {0:[], 1:[], 2:[], 'crossed':0}}
-vehicleTypes = {0:'car', 1:'bus', 2:'truck', 3:'rickshaw', 4:'bike'}
-directionNumbers = {0:'right', 1:'down', 2:'left', 3:'up'}
+vehicles = {
+    'right': {0: [], 1: [], 2: [], 'crossed': 0},
+    'down':  {0: [], 1: [], 2: [], 'crossed': 0},
+    'left':  {0: [], 1: [], 2: [], 'crossed': 0},
+    'up':    {0: [], 1: [], 2: [], 'crossed': 0},
+}
+vehicleTypes     = {0: 'car', 1: 'bus', 2: 'truck', 3: 'rickshaw', 4: 'bike'}
+directionNumbers = {0: 'right', 1: 'down', 2: 'left', 3: 'up'}
 
-# Coordinates of signal image, timer
-signalCoods = [(530,230),(810,230),(810,570),(530,570)]
-signalTimerCoods = [(530,210),(810,210),(810,550),(530,550)]
+signalCoods      = [(530, 230), (810, 230), (810, 570), (530, 570)]
+signalTimerCoods = [(530, 210), (810, 210), (810, 550), (530, 550)]
 
-# Coordinates of stop lines
-stopLines = {'right': 590, 'down': 330, 'left': 800, 'up': 535}
-defaultStop = {'right': 580, 'down': 320, 'left': 810, 'up': 545}
-stops = {'right': [580,580,580], 'down': [320,320,320], 'left': [810,810,810], 'up': [545,545,545]}
+stopLines    = {'right': 590, 'down': 330, 'left': 800, 'up': 535}
+defaultStop  = {'right': 580, 'down': 320, 'left': 810, 'up': 545}
+stops        = {'right': [580, 580, 580], 'down': [320, 320, 320],
+                'left':  [810, 810, 810], 'up':   [545, 545, 545]}
 
-mid = {'right': {'x':705, 'y':445}, 'down': {'x':695, 'y':450}, 'left': {'x':695, 'y':425}, 'up': {'x':695, 'y':400}}
+mid = {
+    'right': {'x': 705, 'y': 445},
+    'down':  {'x': 695, 'y': 450},
+    'left':  {'x': 695, 'y': 425},
+    'up':    {'x': 695, 'y': 400},
+}
 rotationAngle = 3
 
-# Gap between vehicles
-gap = 15    # stopping gap
-gap2 = 15   # moving gap
+gap  = 15
+gap2 = 15
 
-# --- Live status feed shown on screen (and printed to terminal) ---
-statusLog = collections.deque(maxlen=6)
+# ─────────────────────────────────────────────────────────────────────────────
+# Status log (shared across threads)
+# ─────────────────────────────────────────────────────────────────────────────
+statusLog     = collections.deque(maxlen=8)
 statusLogLock = threading.Lock()
 
-def pushStatus(message):
+def pushStatus(msg: str):
     with statusLogLock:
-        statusLog.append(message)
-    print(message)
+        statusLog.append(msg)
+    try:
+        print(msg)
+    except UnicodeEncodeError:
+        try:
+            print(msg.encode('ascii', errors='replace').decode('ascii'))
+        except Exception:
+            pass
 
-ROOT = Path(__file__).resolve().parent
-STATE_FILE = ROOT / "dashboard_state.json"
-CONTROL_FILE = ROOT / "dashboard_control.json"
+# ─────────────────────────────────────────────────────────────────────────────
+# Dashboard / control file paths
+# ─────────────────────────────────────────────────────────────────────────────
+ROOT          = Path(__file__).resolve().parent
+STATE_FILE    = ROOT / "dashboard_state.json"
+CONTROL_FILE  = ROOT / "dashboard_control.json"
+ALARM_WAV     = ROOT / "images" / "alarm.wav"
+
 dashboard_enabled = False
-headless = False
-sim_speed = 1.0
-sim_paused = False
+headless          = False
+sim_speed         = 1.0
+sim_paused        = False
+
 trigger_emergency = False
-trigger_accident = False
-accident_count = 0
-accident_active = False
-accident_end_time = 0
-state_lock = threading.Lock()
+state_lock        = threading.Lock()
 
-decision_history = []
-reward_history = []
-loss_history = []
+# Rolling history lists for dashboard charts
+decision_history   = []
+reward_history     = []
+loss_history       = []
 throughput_history = []
-wait_history = []
-queue_history = []
+wait_history       = []
+queue_history      = []
 
-# --- Emergency vehicle preemption state ---
-preemptFlag = False        # True while an emergency vehicle is waiting for a green
-preemptDirection = None    # direction_number that needs to be preempted to green
-preemptLock = threading.Lock()
-emergencyVehicles = []     # keep references to active emergency vehicles for drawing
-activeEmergencyVehicle = None  # the specific EV that triggered the current preempt
-emergencySpawnInterval = 30    # seconds between emergency vehicle spawns
-emergencyGreenTime = 60        # maximum cap (seconds) for emergency green – actual end is when EV crosses
-shortYellowOnPreempt = 2        # seconds of yellow shown before an emergency preempt cutover
+# ─────────────────────────────────────────────────────────────────────────────
+# Emergency / ambulance state
+# ─────────────────────────────────────────────────────────────────────────────
+preemptFlag            = False
+preemptDirection       = None
+preemptLock            = threading.Lock()
+emergencyVehicles      = []
+activeEmergencyVehicle = None
 
+AMBULANCE_INTERVAL   = 90    # seconds between ambulance spawns
+EMERGENCY_GREEN_CAP  = 60    # max seconds green is held for ambulance
+SHORT_YELLOW_PREEMPT = 2     # shortened yellow when pre-empting for ambulance
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Accident state
+# ─────────────────────────────────────────────────────────────────────────────
+accident_count      = 0
+accident_active     = False
+accident_end_time   = 0.0
+ACCIDENT_INTERVAL   = 120   # seconds between auto-triggered accidents
+ACCIDENT_DURATION   = 15    # seconds the crash scene is shown
+accident_direction  = None  # which lane the crash is in
+accident_position   = (0, 0)
+
+# Spark particles list: each = [x, y, vx, vy, age, max_age]
+accident_sparks = []
+accident_lock   = threading.Lock()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Pygame globals (initialised inside main())
+# ─────────────────────────────────────────────────────────────────────────────
+roadWidth    = 1400
+roadHeight   = 800
+dashWidth    = 380
+screenWidth  = roadWidth + dashWidth
+screenHeight = roadHeight
+
+BLACK      = (0, 0, 0)
+WHITE      = (255, 255, 255)
+RED_COL    = (220, 60, 60)
+panelBg    = (18, 20, 30)
+rowBg      = (35, 38, 52)
+borderColor= (60, 64, 82)
+textColor  = (235, 235, 245)
+mutedColor = (155, 158, 172)
+stateColors= {'green': (50, 200, 90), 'yellow': (230, 190, 50), 'red': (210, 65, 65)}
+
+simulation = None   # pygame.sprite.Group — set in main()
+
+# Fonts — will be created inside main() after pygame.init()
+signalFont = titleFont = nameFont = uiFont = logFont = countFont = countTitleFont = None
+
+# Alarm sound object (pygame.mixer.Sound)
+alarmSound = None
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Argument parsing & dashboard setup
+# ─────────────────────────────────────────────────────────────────────────────
 def parse_args():
-    parser = argparse.ArgumentParser(description="Run the traffic signal simulation")
-    parser.add_argument("--dashboard", action="store_true", help="Enable dashboard state output")
-    parser.add_argument("--dashboard-state", type=str, default=str(STATE_FILE), help="Path to dashboard state JSON")
-    parser.add_argument("--dashboard-control", type=str, default=str(CONTROL_FILE), help="Path to dashboard control JSON")
-    parser.add_argument("--headless", action="store_true", help="Run without rendering the Pygame window")
-    return parser.parse_args()
+    p = argparse.ArgumentParser(description="UrbanFlow AI Traffic Simulation")
+    p.add_argument("--dashboard",         action="store_true")
+    p.add_argument("--dashboard-state",   type=str, default=str(STATE_FILE))
+    p.add_argument("--dashboard-control", type=str, default=str(CONTROL_FILE))
+    p.add_argument("--headless",          action="store_true")
+    return p.parse_args()
+
+
+def setup_dashboard(args):
+    global dashboard_enabled, STATE_FILE, CONTROL_FILE, headless
+    dashboard_enabled = args.dashboard
+    headless          = args.headless
+    STATE_FILE        = Path(args.dashboard_state)
+    CONTROL_FILE      = Path(args.dashboard_control)
+    if dashboard_enabled:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONTROL_FILE.parent.mkdir(parents=True, exist_ok=True)
+        safe_write_json(STATE_FILE, {
+            "time_elapsed": 0, "sim_time": simTime, "sim_running": False,
+            "signals": [], "waiting_by_direction": {d: 0 for d in directionNumbers.values()},
+            "crossed_by_direction": {d: 0 for d in directionNumbers.values()},
+            "total_waiting": 0, "total_crossed": 0, "total_vehicles": 0,
+            "emergency_active": False, "accident_active": False, "accident_count": 0,
+            "dqn": {"decision_history": []}, "forecast": {},
+            "iot": {"esp32_connected": False, "serial_log": []},
+        })
+        pushStatus(f"Dashboard active → {STATE_FILE}")
+
+
+def safe_write_json(path, data):
+    try:
+        tmp = Path(str(path) + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except Exception as exc:
+        print("State write error:", exc)
 
 
 def load_controls():
-    global sim_speed, sim_paused, trigger_emergency, trigger_accident, accident_count, accident_active, accident_end_time
+    """Read dashboard_control.json and apply any commands from the Streamlit UI."""
+    global sim_speed, sim_paused, trigger_emergency, trigger_accident
     if not dashboard_enabled or not CONTROL_FILE.exists():
         return
     try:
@@ -156,133 +256,136 @@ def load_controls():
     except Exception:
         return
     sim_paused = bool(ctrl.get("paused", False))
-    sim_speed = max(0.1, float(ctrl.get("speed", 1.0)))
+    sim_speed  = max(0.1, float(ctrl.get("speed", 1.0)))
 
     if ctrl.get("trigger_emergency", False) and not trigger_emergency:
         trigger_emergency = True
-        direction_number = random.randint(0, noOfSignals-1)
-        lane_number = random.randint(1, 2)
-        ev = Vehicle(lane_number, 'car', direction_number, directionNumbers[direction_number], 0, is_emergency=True)
+        dn = random.randint(0, noOfSignals - 1)
+        ln = random.randint(1, 2)
+        ev = Vehicle(ln, 'ambulance', dn, directionNumbers[dn], 0, is_emergency=True)
         emergencyVehicles.append(ev)
-        requestEmergencyPreempt(direction_number, ev)
-
-    if ctrl.get("trigger_accident", False) and not accident_active:
-        trigger_accident = True
-        accident_count += 1
-        accident_active = True
-        accident_end_time = time.time() + 15
-        pushStatus("Simulated lane incident triggered. Adaptive control is adjusting flow.")
+        requestEmergencyPreempt(dn, ev)
 
     if ctrl.get("save_model", False):
-        pushStatus("Dashboard requested model save. (Simulated)")
+        pushStatus("Dashboard: model save requested (simulated).")
     if ctrl.get("load_model", False):
-        pushStatus("Dashboard requested model load. (Simulated)")
+        pushStatus("Dashboard: model load requested (simulated).")
 
 
-def safe_write_json(path, data):
-    try:
-        tmp_path = Path(str(path) + ".tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp_path, path)
-    except Exception as exc:
-        print("State write error:", exc)
+# ─────────────────────────────────────────────────────────────────────────────
+# Utility wait() — respects sim_speed and sim_paused
+# ─────────────────────────────────────────────────────────────────────────────
+def wait(seconds: float):
+    start    = time.time()
+    duration = seconds / max(sim_speed, 0.1)
+    while True:
+        load_controls()
+        if not sim_paused:
+            if time.time() - start >= duration:
+                break
+        time.sleep(0.05)
 
 
-def count_waiting_near_light(direction, radius=160):
+# ─────────────────────────────────────────────────────────────────────────────
+# Vehicle queue counting (used for adaptive green time)
+# ─────────────────────────────────────────────────────────────────────────────
+def count_waiting_near_light(direction: str, radius: int = 160) -> int:
     count = 0
-    for lane_idx in range(0, 3):
-        for vehicle in vehicles[direction][lane_idx]:
-            if vehicle.crossed == 0:
+    for lane_idx in range(3):
+        for v in vehicles[direction][lane_idx]:
+            if v.crossed == 0:
                 if direction == 'right':
-                    if vehicle.x + vehicle.currentImage.get_rect().width >= stopLines[direction] - radius:
+                    if v.x + v.currentImage.get_rect().width >= stopLines[direction] - radius:
                         count += 1
                 elif direction == 'left':
-                    if vehicle.x <= stopLines[direction] + radius:
+                    if v.x <= stopLines[direction] + radius:
                         count += 1
                 elif direction == 'down':
-                    if vehicle.y + vehicle.currentImage.get_rect().height >= stopLines[direction] - radius:
+                    if v.y + v.currentImage.get_rect().height >= stopLines[direction] - radius:
                         count += 1
                 elif direction == 'up':
-                    if vehicle.y <= stopLines[direction] + radius:
+                    if v.y <= stopLines[direction] + radius:
                         count += 1
     return count
 
 
+def count_all_waiting(direction: str) -> int:
+    """Total vehicles not yet crossed in this direction."""
+    return sum(
+        1 for lane_idx in range(3)
+        for v in vehicles[direction][lane_idx]
+        if v.crossed == 0
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Dashboard state writer
+# ─────────────────────────────────────────────────────────────────────────────
 def update_state():
     if not dashboard_enabled:
         return
     with state_lock:
-        waiting_by_direction = {}
-        crossed_by_direction = {}
-        total_waiting = 0
-        total_crossed = 0
-        for direction in directionNumbers.values():
-            waiting_count = 0
-            crossed_count = vehicles[direction]['crossed']
-            for lane_idx in range(0, 3):
-                for vehicle in vehicles[direction][lane_idx]:
-                    if vehicle.crossed == 0:
-                        waiting_count += 1
-            waiting_by_direction[direction] = waiting_count
-            crossed_by_direction[direction] = crossed_count
-            total_waiting += waiting_count
-            total_crossed += crossed_count
+        waiting_by_dir = {}
+        crossed_by_dir = {}
+        total_waiting  = 0
+        total_crossed  = 0
+        for d in directionNumbers.values():
+            wc = count_all_waiting(d)
+            cc = vehicles[d]['crossed']
+            waiting_by_dir[d] = wc
+            crossed_by_dir[d] = cc
+            total_waiting += wc
+            total_crossed += cc
 
         total_vehicles = total_waiting + total_crossed
-        state_signals = []
-        for idx, direction in enumerate(directionNumbers.values()):
+        state_signals  = []
+        for idx, d in enumerate(directionNumbers.values()):
             if idx == currentGreen:
                 if currentYellow == 1:
-                    state = 'yellow'
-                    timer = signals[idx].yellow
+                    st, tm = 'yellow', signals[idx].yellow
                 else:
-                    state = 'green'
-                    timer = signals[idx].green
+                    st, tm = 'green',  signals[idx].green
             else:
-                state = 'red'
-                timer = signals[idx].red
+                st, tm = 'red', signals[idx].red
             state_signals.append({
-                "id": idx,
-                "direction": direction,
-                "state": state,
-                "timer": max(0, timer),
-                "waiting": waiting_by_direction[direction],
-                "crossed": crossed_by_direction[direction],
-                "total_green_time": signals[idx].totalGreenTime
+                "id": idx, "direction": d,
+                "state": st, "timer": max(0, tm),
+                "waiting": waiting_by_dir[d],
+                "crossed": crossed_by_dir[d],
+                "total_green_time": signals[idx].totalGreenTime,
             })
 
-        avg_queue = total_waiting / float(noOfSignals) if noOfSignals else 0.0
+        avg_queue  = total_waiting / float(noOfSignals) if noOfSignals else 0.0
         throughput = total_crossed / float(max(timeElapsed, 1)) * 60.0
-        reward = max(0.0, 100.0 - avg_queue * 7.0 - sum(waiting_by_direction.values()) * 0.4)
-        loss = max(0.0, 0.5 - reward * 0.001)
-        epsilon = max(0.05, 1.0 - timeElapsed / 200.0)
+        reward     = max(0.0, 100.0 - avg_queue * 7.0 - sum(waiting_by_dir.values()) * 0.4)
+        loss       = max(0.0, 0.5 - reward * 0.001)
+        epsilon    = max(0.05, 1.0 - timeElapsed / 200.0)
+
+        reward_history.append(round(reward, 2))
+        throughput_history.append(round(throughput, 2))
+        wait_history.append(round(avg_queue, 2))
+        queue_history.append(round(avg_queue, 2))
 
         dqn_state = {
-            "epsilon": epsilon,
-            "reward": reward,
-            "loss": loss,
-            "avg_wait": avg_queue,
-            "avg_queue": avg_queue,
-            "throughput": throughput,
-            "current_state": [waiting_by_direction[d] for d in directionNumbers.values()],
+            "epsilon": epsilon, "reward": reward, "loss": loss,
+            "avg_wait": avg_queue, "avg_queue": avg_queue, "throughput": throughput,
+            "current_state": [waiting_by_dir[d] for d in directionNumbers.values()],
             "current_action": directionNumbers[currentGreen],
-            "q_values": {direction: max(0.0, 25.0 - waiting_by_direction[direction] * 2.5) for direction in directionNumbers.values()},
+            "q_values": {d: max(0.0, 25.0 - waiting_by_dir[d] * 2.5) for d in directionNumbers.values()},
             "confidence": min(1.0, max(0.0, 0.8 - avg_queue * 0.02)),
-            "reward_history": reward_history[-100:],
-            "loss_history": loss_history[-100:],
+            "reward_history":     reward_history[-100:],
+            "loss_history":       loss_history[-100:],
             "throughput_history": throughput_history[-100:],
-            "wait_history": wait_history[-100:],
-            "queue_history": queue_history[-100:],
-            "decision_history": decision_history[-100:]
+            "wait_history":       wait_history[-100:],
+            "queue_history":      queue_history[-100:],
+            "decision_history":   decision_history[-100:],
         }
 
         forecast = {
-            "congestion_risk": {direction: min(1.0, waiting_by_direction[direction] / 12.0) for direction in directionNumbers.values()},
-            "accident_risk": min(1.0, accident_count / 10.0),
+            "congestion_risk": {d: min(1.0, waiting_by_dir[d] / 12.0) for d in directionNumbers.values()},
             "green_corridor_active": preemptFlag,
-            "predicted_wait_5min": avg_queue * 1.2,
-            "predicted_throughput_5min": throughput * 0.85
+            "predicted_wait_5min":   avg_queue * 1.2,
+            "predicted_throughput_5min": throughput * 0.85,
         }
 
         iot = {
@@ -291,298 +394,345 @@ def update_state():
             "hardware_status": {
                 "sensor_north": "OK" if dashboard_enabled else "OFFLINE",
                 "sensor_south": "OK" if dashboard_enabled else "OFFLINE",
-                "sensor_east": "OK" if dashboard_enabled else "OFFLINE",
-                "sensor_west": "OK" if dashboard_enabled else "OFFLINE",
-                "controller": "CONNECTED" if dashboard_enabled else "DISCONNECTED"
+                "sensor_east":  "OK" if dashboard_enabled else "OFFLINE",
+                "sensor_west":  "OK" if dashboard_enabled else "OFFLINE",
+                "controller":   "CONNECTED" if dashboard_enabled else "DISCONNECTED",
             },
-            "live_signal_states": {direction: signal["state"] for direction, signal in zip(directionNumbers.values(), state_signals)}
+            "live_signal_states": {d: sig["state"] for d, sig in zip(directionNumbers.values(), state_signals)},
         }
 
+        accident_remaining = 0
+
         state = {
-            "time_elapsed": timeElapsed,
-            "sim_time": simTime,
+            "time_elapsed": timeElapsed,   "sim_time": simTime,
             "sim_running": True,
             "current_green": directionNumbers[currentGreen],
-            "next_green": directionNumbers[nextGreen],
+            "next_green":    directionNumbers[nextGreen],
             "current_phase": "yellow" if currentYellow else "green",
             "signals": state_signals,
-            "waiting_by_direction": waiting_by_direction,
-            "crossed_by_direction": crossed_by_direction,
-            "total_waiting": total_waiting,
-            "total_crossed": total_crossed,
+            "waiting_by_direction": waiting_by_dir,
+            "crossed_by_direction": crossed_by_dir,
+            "total_waiting": total_waiting,  "total_crossed": total_crossed,
             "total_vehicles": total_vehicles,
-            "emergency_active": preemptFlag,
+            "emergency_active":    preemptFlag,
             "emergency_direction": directionNumbers.get(preemptDirection) if preemptDirection is not None else None,
-            "accident_count": accident_count,
             "ai_model": {
-                "name": "Adaptive traffic density control",
-                "task": "Green time optimization using local queue detection",
-                "config_file": "yolo.cfg",
-                "weights_file": "yolov2.weights",
-                "confidence_threshold": 0.3,
-                "signal_strategy": "Adaptive green time based on queue length near the signal"
+                "name": "Adaptive Traffic Density Control",
+                "task": "Green time optimization via vehicle queue detection",
+                "signal_strategy": "15s green (<20 vehicles), 30s green (>=20 vehicles)",
             },
-            "dqn": dqn_state,
-            "forecast": forecast,
-            "iot": iot,
-            "events": list(statusLog)
+            "dqn": dqn_state,   "forecast": forecast,
+            "iot": iot,         "events": list(statusLog),
         }
         safe_write_json(STATE_FILE, state)
 
 
-def wait(seconds):
-    global accident_active, accident_end_time
-    start = time.time()
-    duration = seconds / max(sim_speed, 0.1)
-    while True:
-        load_controls()
-        if not sim_paused:
-            elapsed = time.time() - start
-            if elapsed >= duration:
-                break
-        time.sleep(0.05)
-        if accident_active and time.time() >= accident_end_time:
-            accident_active = False
-            pushStatus("Lane incident cleared.")
+# ─────────────────────────────────────────────────────────────────────────────
+# Ambulance sprite drawing  (drawn onto a Surface — no external PNG needed)
+# ─────────────────────────────────────────────────────────────────────────────
+def _draw_ambulance_surface(w: int, h: int, direction: str) -> pygame.Surface:
+    """
+    Create a Pygame Surface with a top-down ambulance drawn on it.
+    The vehicle body is white with a bold red cross, blue/red siren lights,
+    and 'AMBULANCE' text.  The sprite is rotated to match `direction`.
+    """
+    # We always draw facing RIGHT, then rotate.
+    bw, bh = max(w, h), min(w, h)   # landscape orientation before rotation
+
+    surf = pygame.Surface((bw, bh), pygame.SRCALPHA)
+    surf.fill((0, 0, 0, 0))
+
+    body_rect = pygame.Rect(1, 1, bw - 2, bh - 2)
+
+    # --- White body ---
+    pygame.draw.rect(surf, (245, 245, 245), body_rect, border_radius=4)
+
+    # --- Red stripe along the side ---
+    stripe_h = max(4, bh // 5)
+    pygame.draw.rect(surf, (220, 30, 30), (1, bh // 2 - stripe_h // 2, bw - 2, stripe_h))
+
+    # --- Red cross on the roof ---
+    cx, cy = bw // 2, bh // 2
+    cross_len = min(bw, bh) // 3
+    cross_thick = max(3, cross_len // 3)
+    pygame.draw.rect(surf, (230, 20, 20),
+                     (cx - cross_len, cy - cross_thick // 2, cross_len * 2, cross_thick))
+    pygame.draw.rect(surf, (230, 20, 20),
+                     (cx - cross_thick // 2, cy - cross_len, cross_thick, cross_len * 2))
+
+    # --- Siren lights (front) ---
+    siren_y = bh // 2
+    pygame.draw.circle(surf, (0, 80, 255),  (bw - 6, siren_y - 4), 3)
+    pygame.draw.circle(surf, (255, 40, 40), (bw - 6, siren_y + 4), 3)
+
+    # --- Windshield (dark rectangle at front) ---
+    ws_w = max(4, bw // 6)
+    pygame.draw.rect(surf, (60, 100, 160), (bw - ws_w - 1, bh // 4, ws_w, bh // 2), border_radius=2)
+
+    # --- Dark wheels ---
+    wheel_r = max(3, bh // 5)
+    for wpos in [(wheel_r, wheel_r), (wheel_r, bh - wheel_r),
+                 (bw - wheel_r - 2, wheel_r), (bw - wheel_r - 2, bh - wheel_r)]:
+        pygame.draw.circle(surf, (40, 40, 40), wpos, wheel_r)
+        pygame.draw.circle(surf, (80, 80, 80), wpos, max(1, wheel_r - 2))
+
+    # --- "AMB" text ---
+    try:
+        font = pygame.font.Font(None, max(10, bh // 2))
+        txt  = font.render("AMB", True, (200, 30, 30))
+        surf.blit(txt, (4, bh // 2 - txt.get_height() // 2))
+    except Exception:
+        pass
+
+    # Now rotate to match direction
+    if direction == 'left':
+        surf = pygame.transform.flip(surf, True, False)
+    elif direction == 'down':
+        surf = pygame.transform.rotate(surf, -90)
+    elif direction == 'up':
+        surf = pygame.transform.rotate(surf, 90)
+    # 'right' → no rotation needed
+
+    return surf
 
 
-def setup_dashboard(args):
-    global dashboard_enabled, STATE_FILE, CONTROL_FILE, headless
-    dashboard_enabled = args.dashboard
-    headless = args.headless
-    STATE_FILE = Path(args.dashboard_state)
-    CONTROL_FILE = Path(args.dashboard_control)
-    if dashboard_enabled:
-        pushStatus(f"Dashboard mode active, state file at {STATE_FILE}")
-        CONTROL_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        safe_write_json(STATE_FILE, {
-            "time_elapsed": 0,
-            "sim_time": simTime,
-            "sim_running": False,
-            "signals": [],
-            "waiting_by_direction": {d: 0 for d in directionNumbers.values()},
-            "crossed_by_direction": {d: 0 for d in directionNumbers.values()},
-            "total_waiting": 0,
-            "total_crossed": 0,
-            "total_vehicles": 0,
-            "emergency_active": False,
-            "accident_count": 0,
-            "dqn": {"decision_history": []},
-            "forecast": {},
-            "iot": {"esp32_connected": False, "serial_log": []}
-        })
-
-pygame.init()
-simulation = pygame.sprite.Group()
-
-# --- Screen layout: the road/intersection keeps its original 1400x800 area,
-# a dedicated sidebar is added alongside it so status text never has to be
-# squeezed into (or overlap) the road scene ---
-roadWidth = 1400
-roadHeight = 800
-dashboardWidth = 380
-screenWidth = roadWidth + dashboardWidth
-screenHeight = roadHeight
-
-black = (0, 0, 0)
-white = (255, 255, 255)
-red = (220, 60, 60)
-panelBg = (25, 28, 38)
-rowBg = (40, 44, 58)
-borderColor = (70, 74, 90)
-textColor = (235, 235, 235)
-mutedColor = (175, 178, 188)
-stateColors = {'green': (60, 200, 100), 'yellow': (235, 195, 60), 'red': (220, 70, 70)}
-
-signalFont = pygame.font.Font(None, 30)
-nameFont = pygame.font.Font(None, 26)
-uiFont = pygame.font.Font(None, 22)
-titleFont = pygame.font.Font(None, 30)
-logFont = pygame.font.Font(None, 20)
-
+# ─────────────────────────────────────────────────────────────────────────────
+# Classes
+# ─────────────────────────────────────────────────────────────────────────────
 class TrafficSignal:
     def __init__(self, red, yellow, green, minimum, maximum):
-        self.red = red
-        self.yellow = yellow
-        self.green = green
-        self.minimum = minimum
-        self.maximum = maximum
-        self.signalText = "30"
+        self.red           = red
+        self.yellow        = yellow
+        self.green         = green
+        self.minimum       = minimum
+        self.maximum       = maximum
+        self.signalText    = "30"
         self.totalGreenTime = 0
-        
-class Vehicle(pygame.sprite.Sprite):
-    def __init__(self, lane, vehicleClass, direction_number, direction, will_turn, is_emergency=False):
-        pygame.sprite.Sprite.__init__(self)
-        self.lane = lane
-        self.vehicleClass = vehicleClass
-        self.speed = speeds[vehicleClass]
-        self.direction_number = direction_number
-        self.direction = direction
-        self.x = x[direction][lane]
-        self.y = y[direction][lane]
-        self.crossed = 0
-        self.willTurn = will_turn
-        self.turned = 0
-        self.rotateAngle = 0
-        self.isEmergency = is_emergency
-        vehicles[direction][lane].append(self)
-        # self.stop = stops[direction][lane]
-        self.index = len(vehicles[direction][lane]) - 1
-        path = "images/" + direction + "/" + vehicleClass + ".png"
-        self.originalImage = pygame.image.load(path)
-        self.currentImage = pygame.image.load(path)
 
-    
-        if(direction=='right'):
-            if(len(vehicles[direction][lane])>1 and vehicles[direction][lane][self.index-1].crossed==0):    # if more than 1 vehicle in the lane of vehicle before it has crossed stop line
-                self.stop = vehicles[direction][lane][self.index-1].stop - vehicles[direction][lane][self.index-1].currentImage.get_rect().width - gap         # setting stop coordinate as: stop coordinate of next vehicle - width of next vehicle - gap
-            else:
-                self.stop = defaultStop[direction]
-            # Set new starting and stopping coordinate
-            temp = self.currentImage.get_rect().width + gap    
-            x[direction][lane] -= temp
-            stops[direction][lane] -= temp
-        elif(direction=='left'):
-            if(len(vehicles[direction][lane])>1 and vehicles[direction][lane][self.index-1].crossed==0):
-                self.stop = vehicles[direction][lane][self.index-1].stop + vehicles[direction][lane][self.index-1].currentImage.get_rect().width + gap
+
+class Vehicle(pygame.sprite.Sprite):
+    def __init__(self, lane, vehicleClass, direction_number, direction, will_turn,
+                 is_emergency=False):
+        pygame.sprite.Sprite.__init__(self)
+        self.lane             = lane
+        self.vehicleClass     = vehicleClass
+        self.speed            = speeds.get(vehicleClass, 2.25)
+        self.direction_number = direction_number
+        self.direction        = direction
+        self.x                = x[direction][lane]
+        self.y                = y[direction][lane]
+        self.crossed          = 0
+        self.willTurn         = will_turn
+        self.turned           = 0
+        self.rotateAngle      = 0
+        self.isEmergency      = is_emergency
+
+        vehicles[direction][lane].append(self)
+        self.index = len(vehicles[direction][lane]) - 1
+
+        if vehicleClass == 'ambulance':
+            # Determine sprite size from the car image in same direction
+            car_path = f"images/{direction}/car.png"
+            ref = pygame.image.load(car_path)
+            rw, rh = ref.get_size()
+            self.originalImage = _draw_ambulance_surface(rw, rh, direction)
+            self.currentImage  = self.originalImage.copy()
+        else:
+            path = f"images/{direction}/{vehicleClass}.png"
+            self.originalImage = pygame.image.load(path)
+            self.currentImage  = pygame.image.load(path)
+
+        if direction == 'right':
+            if len(vehicles[direction][lane]) > 1 and vehicles[direction][lane][self.index - 1].crossed == 0:
+                self.stop = (vehicles[direction][lane][self.index - 1].stop
+                             - vehicles[direction][lane][self.index - 1].currentImage.get_rect().width - gap)
             else:
                 self.stop = defaultStop[direction]
             temp = self.currentImage.get_rect().width + gap
-            x[direction][lane] += temp
-            stops[direction][lane] += temp
-        elif(direction=='down'):
-            if(len(vehicles[direction][lane])>1 and vehicles[direction][lane][self.index-1].crossed==0):
-                self.stop = vehicles[direction][lane][self.index-1].stop - vehicles[direction][lane][self.index-1].currentImage.get_rect().height - gap
-            else:
-                self.stop = defaultStop[direction]
-            temp = self.currentImage.get_rect().height + gap
-            y[direction][lane] -= temp
+            x[direction][lane]    -= temp
             stops[direction][lane] -= temp
-        elif(direction=='up'):
-            if(len(vehicles[direction][lane])>1 and vehicles[direction][lane][self.index-1].crossed==0):
-                self.stop = vehicles[direction][lane][self.index-1].stop + vehicles[direction][lane][self.index-1].currentImage.get_rect().height + gap
+
+        elif direction == 'left':
+            if len(vehicles[direction][lane]) > 1 and vehicles[direction][lane][self.index - 1].crossed == 0:
+                self.stop = (vehicles[direction][lane][self.index - 1].stop
+                             + vehicles[direction][lane][self.index - 1].currentImage.get_rect().width + gap)
+            else:
+                self.stop = defaultStop[direction]
+            temp = self.currentImage.get_rect().width + gap
+            x[direction][lane]    += temp
+            stops[direction][lane] += temp
+
+        elif direction == 'down':
+            if len(vehicles[direction][lane]) > 1 and vehicles[direction][lane][self.index - 1].crossed == 0:
+                self.stop = (vehicles[direction][lane][self.index - 1].stop
+                             - vehicles[direction][lane][self.index - 1].currentImage.get_rect().height - gap)
             else:
                 self.stop = defaultStop[direction]
             temp = self.currentImage.get_rect().height + gap
-            y[direction][lane] += temp
+            y[direction][lane]    -= temp
+            stops[direction][lane] -= temp
+
+        elif direction == 'up':
+            if len(vehicles[direction][lane]) > 1 and vehicles[direction][lane][self.index - 1].crossed == 0:
+                self.stop = (vehicles[direction][lane][self.index - 1].stop
+                             + vehicles[direction][lane][self.index - 1].currentImage.get_rect().height + gap)
+            else:
+                self.stop = defaultStop[direction]
+            temp = self.currentImage.get_rect().height + gap
+            y[direction][lane]    += temp
             stops[direction][lane] += temp
+
         simulation.add(self)
 
     def render(self, screen):
         screen.blit(self.currentImage, (self.x, self.y))
 
     def move(self):
-        if(self.direction=='right'):
-            if(self.crossed==0 and self.x+self.currentImage.get_rect().width>stopLines[self.direction]):   # if the image has crossed stop line now
+        d = self.direction
+        if d == 'right':
+            if self.crossed == 0 and self.x + self.currentImage.get_rect().width > stopLines[d]:
                 self.crossed = 1
-                vehicles[self.direction]['crossed'] += 1
-            if(self.willTurn==1):
-                if(self.crossed==0 or self.x+self.currentImage.get_rect().width<mid[self.direction]['x']):
-                    if((self.x+self.currentImage.get_rect().width<=self.stop or (currentGreen==0 and currentYellow==0) or self.crossed==1) and (self.index==0 or self.x+self.currentImage.get_rect().width<(vehicles[self.direction][self.lane][self.index-1].x - gap2) or vehicles[self.direction][self.lane][self.index-1].turned==1)):                
+                vehicles[d]['crossed'] += 1
+            if self.willTurn == 1:
+                if self.crossed == 0 or self.x + self.currentImage.get_rect().width < mid[d]['x']:
+                    if ((self.x + self.currentImage.get_rect().width <= self.stop
+                         or (currentGreen == 0 and currentYellow == 0)
+                         or self.crossed == 1)
+                            and (self.index == 0
+                                 or self.x + self.currentImage.get_rect().width < vehicles[d][self.lane][self.index - 1].x - gap2
+                                 or vehicles[d][self.lane][self.index - 1].turned == 1)):
                         self.x += self.speed
-                else:   
-                    if(self.turned==0):
+                else:
+                    if self.turned == 0:
                         self.rotateAngle += rotationAngle
                         self.currentImage = pygame.transform.rotate(self.originalImage, -self.rotateAngle)
-                        self.x += 2
-                        self.y += 1.8
-                        if(self.rotateAngle==90):
+                        self.x += 2;  self.y += 1.8
+                        if self.rotateAngle == 90:
                             self.turned = 1
-                            # path = "images/" + directionNumbers[((self.direction_number+1)%noOfSignals)] + "/" + self.vehicleClass + ".png"
-                            # self.x = mid[self.direction]['x']
-                            # self.y = mid[self.direction]['y']
-                            # self.image = pygame.image.load(path)
                     else:
-                        if(self.index==0 or self.y+self.currentImage.get_rect().height<(vehicles[self.direction][self.lane][self.index-1].y - gap2) or self.x+self.currentImage.get_rect().width<(vehicles[self.direction][self.lane][self.index-1].x - gap2)):
+                        if (self.index == 0
+                                or self.y + self.currentImage.get_rect().height < vehicles[d][self.lane][self.index - 1].y - gap2
+                                or self.x + self.currentImage.get_rect().width < vehicles[d][self.lane][self.index - 1].x - gap2):
                             self.y += self.speed
-            else: 
-                if((self.x+self.currentImage.get_rect().width<=self.stop or self.crossed == 1 or (currentGreen==0 and currentYellow==0)) and (self.index==0 or self.x+self.currentImage.get_rect().width<(vehicles[self.direction][self.lane][self.index-1].x - gap2) or (vehicles[self.direction][self.lane][self.index-1].turned==1))):                
-                # (if the image has not reached its stop coordinate or has crossed stop line or has green signal) and (it is either the first vehicle in that lane or it is has enough gap to the next vehicle in that lane)
-                    self.x += self.speed  # move the vehicle
+            else:
+                if ((self.x + self.currentImage.get_rect().width <= self.stop
+                     or self.crossed == 1
+                     or (currentGreen == 0 and currentYellow == 0))
+                        and (self.index == 0
+                             or self.x + self.currentImage.get_rect().width < vehicles[d][self.lane][self.index - 1].x - gap2
+                             or vehicles[d][self.lane][self.index - 1].turned == 1)):
+                    self.x += self.speed
 
-
-
-        elif(self.direction=='down'):
-            if(self.crossed==0 and self.y+self.currentImage.get_rect().height>stopLines[self.direction]):
+        elif d == 'down':
+            if self.crossed == 0 and self.y + self.currentImage.get_rect().height > stopLines[d]:
                 self.crossed = 1
-                vehicles[self.direction]['crossed'] += 1
-            if(self.willTurn==1):
-                if(self.crossed==0 or self.y+self.currentImage.get_rect().height<mid[self.direction]['y']):
-                    if((self.y+self.currentImage.get_rect().height<=self.stop or (currentGreen==1 and currentYellow==0) or self.crossed==1) and (self.index==0 or self.y+self.currentImage.get_rect().height<(vehicles[self.direction][self.lane][self.index-1].y - gap2) or vehicles[self.direction][self.lane][self.index-1].turned==1)):                
+                vehicles[d]['crossed'] += 1
+            if self.willTurn == 1:
+                if self.crossed == 0 or self.y + self.currentImage.get_rect().height < mid[d]['y']:
+                    if ((self.y + self.currentImage.get_rect().height <= self.stop
+                         or (currentGreen == 1 and currentYellow == 0)
+                         or self.crossed == 1)
+                            and (self.index == 0
+                                 or self.y + self.currentImage.get_rect().height < vehicles[d][self.lane][self.index - 1].y - gap2
+                                 or vehicles[d][self.lane][self.index - 1].turned == 1)):
                         self.y += self.speed
-                else:   
-                    if(self.turned==0):
+                else:
+                    if self.turned == 0:
                         self.rotateAngle += rotationAngle
                         self.currentImage = pygame.transform.rotate(self.originalImage, -self.rotateAngle)
-                        self.x -= 2.5
-                        self.y += 2
-                        if(self.rotateAngle==90):
+                        self.x -= 2.5;  self.y += 2
+                        if self.rotateAngle == 90:
                             self.turned = 1
                     else:
-                        if(self.index==0 or self.x>(vehicles[self.direction][self.lane][self.index-1].x + vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().width + gap2) or self.y<(vehicles[self.direction][self.lane][self.index-1].y - gap2)):
+                        if (self.index == 0
+                                or self.x > vehicles[d][self.lane][self.index - 1].x + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().width + gap2
+                                or self.y < vehicles[d][self.lane][self.index - 1].y - gap2):
                             self.x -= self.speed
-            else: 
-                if((self.y+self.currentImage.get_rect().height<=self.stop or self.crossed == 1 or (currentGreen==1 and currentYellow==0)) and (self.index==0 or self.y+self.currentImage.get_rect().height<(vehicles[self.direction][self.lane][self.index-1].y - gap2) or (vehicles[self.direction][self.lane][self.index-1].turned==1))):                
+            else:
+                if ((self.y + self.currentImage.get_rect().height <= self.stop
+                     or self.crossed == 1
+                     or (currentGreen == 1 and currentYellow == 0))
+                        and (self.index == 0
+                             or self.y + self.currentImage.get_rect().height < vehicles[d][self.lane][self.index - 1].y - gap2
+                             or vehicles[d][self.lane][self.index - 1].turned == 1)):
                     self.y += self.speed
-            
-        elif(self.direction=='left'):
-            if(self.crossed==0 and self.x<stopLines[self.direction]):
+
+        elif d == 'left':
+            if self.crossed == 0 and self.x < stopLines[d]:
                 self.crossed = 1
-                vehicles[self.direction]['crossed'] += 1
-            if(self.willTurn==1):
-                if(self.crossed==0 or self.x>mid[self.direction]['x']):
-                    if((self.x>=self.stop or (currentGreen==2 and currentYellow==0) or self.crossed==1) and (self.index==0 or self.x>(vehicles[self.direction][self.lane][self.index-1].x + vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().width + gap2) or vehicles[self.direction][self.lane][self.index-1].turned==1)):                
+                vehicles[d]['crossed'] += 1
+            if self.willTurn == 1:
+                if self.crossed == 0 or self.x > mid[d]['x']:
+                    if ((self.x >= self.stop
+                         or (currentGreen == 2 and currentYellow == 0)
+                         or self.crossed == 1)
+                            and (self.index == 0
+                                 or self.x > vehicles[d][self.lane][self.index - 1].x + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().width + gap2
+                                 or vehicles[d][self.lane][self.index - 1].turned == 1)):
                         self.x -= self.speed
-                else: 
-                    if(self.turned==0):
+                else:
+                    if self.turned == 0:
                         self.rotateAngle += rotationAngle
                         self.currentImage = pygame.transform.rotate(self.originalImage, -self.rotateAngle)
-                        self.x -= 1.8
-                        self.y -= 2.5
-                        if(self.rotateAngle==90):
+                        self.x -= 1.8;  self.y -= 2.5
+                        if self.rotateAngle == 90:
                             self.turned = 1
-                            # path = "images/" + directionNumbers[((self.direction_number+1)%noOfSignals)] + "/" + self.vehicleClass + ".png"
-                            # self.x = mid[self.direction]['x']
-                            # self.y = mid[self.direction]['y']
-                            # self.currentImage = pygame.image.load(path)
                     else:
-                        if(self.index==0 or self.y>(vehicles[self.direction][self.lane][self.index-1].y + vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().height +  gap2) or self.x>(vehicles[self.direction][self.lane][self.index-1].x + gap2)):
+                        if (self.index == 0
+                                or self.y > vehicles[d][self.lane][self.index - 1].y + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().height + gap2
+                                or self.x > vehicles[d][self.lane][self.index - 1].x + gap2):
                             self.y -= self.speed
-            else: 
-                if((self.x>=self.stop or self.crossed == 1 or (currentGreen==2 and currentYellow==0)) and (self.index==0 or self.x>(vehicles[self.direction][self.lane][self.index-1].x + vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().width + gap2) or (vehicles[self.direction][self.lane][self.index-1].turned==1))):                
-                # (if the image has not reached its stop coordinate or has crossed stop line or has green signal) and (it is either the first vehicle in that lane or it is has enough gap to the next vehicle in that lane)
-                    self.x -= self.speed  # move the vehicle    
-            # if((self.x>=self.stop or self.crossed == 1 or (currentGreen==2 and currentYellow==0)) and (self.index==0 or self.x>(vehicles[self.direction][self.lane][self.index-1].x + vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().width + gap2))):                
-            #     self.x -= self.speed
-        elif(self.direction=='up'):
-            if(self.crossed==0 and self.y<stopLines[self.direction]):
+            else:
+                if ((self.x >= self.stop
+                     or self.crossed == 1
+                     or (currentGreen == 2 and currentYellow == 0))
+                        and (self.index == 0
+                             or self.x > vehicles[d][self.lane][self.index - 1].x + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().width + gap2
+                             or vehicles[d][self.lane][self.index - 1].turned == 1)):
+                    self.x -= self.speed
+
+        elif d == 'up':
+            if self.crossed == 0 and self.y < stopLines[d]:
                 self.crossed = 1
-                vehicles[self.direction]['crossed'] += 1
-            if(self.willTurn==1):
-                if(self.crossed==0 or self.y>mid[self.direction]['y']):
-                    if((self.y>=self.stop or (currentGreen==3 and currentYellow==0) or self.crossed == 1) and (self.index==0 or self.y>(vehicles[self.direction][self.lane][self.index-1].y + vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().height +  gap2) or vehicles[self.direction][self.lane][self.index-1].turned==1)):
+                vehicles[d]['crossed'] += 1
+            if self.willTurn == 1:
+                if self.crossed == 0 or self.y > mid[d]['y']:
+                    if ((self.y >= self.stop
+                         or (currentGreen == 3 and currentYellow == 0)
+                         or self.crossed == 1)
+                            and (self.index == 0
+                                 or self.y > vehicles[d][self.lane][self.index - 1].y + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().height + gap2
+                                 or vehicles[d][self.lane][self.index - 1].turned == 1)):
                         self.y -= self.speed
-                else:   
-                    if(self.turned==0):
+                else:
+                    if self.turned == 0:
                         self.rotateAngle += rotationAngle
                         self.currentImage = pygame.transform.rotate(self.originalImage, -self.rotateAngle)
-                        self.x += 1
-                        self.y -= 1
-                        if(self.rotateAngle==90):
+                        self.x += 1;  self.y -= 1
+                        if self.rotateAngle == 90:
                             self.turned = 1
                     else:
-                        if(self.index==0 or self.x<(vehicles[self.direction][self.lane][self.index-1].x - vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().width - gap2) or self.y>(vehicles[self.direction][self.lane][self.index-1].y + gap2)):
+                        if (self.index == 0
+                                or self.x < vehicles[d][self.lane][self.index - 1].x - vehicles[d][self.lane][self.index - 1].currentImage.get_rect().width - gap2
+                                or self.y > vehicles[d][self.lane][self.index - 1].y + gap2):
                             self.x += self.speed
-            else: 
-                if((self.y>=self.stop or self.crossed == 1 or (currentGreen==3 and currentYellow==0)) and (self.index==0 or self.y>(vehicles[self.direction][self.lane][self.index-1].y + vehicles[self.direction][self.lane][self.index-1].currentImage.get_rect().height + gap2) or (vehicles[self.direction][self.lane][self.index-1].turned==1))):                
+            else:
+                if ((self.y >= self.stop
+                     or self.crossed == 1
+                     or (currentGreen == 3 and currentYellow == 0))
+                        and (self.index == 0
+                             or self.y > vehicles[d][self.lane][self.index - 1].y + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().height + gap2
+                             or vehicles[d][self.lane][self.index - 1].turned == 1)):
                     self.y -= self.speed
 
-# Initialization of signals with default values
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Signal initialisation & timing loop
+# ─────────────────────────────────────────────────────────────────────────────
 def initialize():
     ts1 = TrafficSignal(0, defaultYellow, defaultGreen, defaultMinimum, defaultMaximum)
     signals.append(ts1)
-    ts2 = TrafficSignal(ts1.red+ts1.yellow+ts1.green, defaultYellow, defaultGreen, defaultMinimum, defaultMaximum)
+    ts2 = TrafficSignal(ts1.red + ts1.yellow + ts1.green, defaultYellow, defaultGreen, defaultMinimum, defaultMaximum)
     signals.append(ts2)
     ts3 = TrafficSignal(defaultRed, defaultYellow, defaultGreen, defaultMinimum, defaultMaximum)
     signals.append(ts3)
@@ -590,204 +740,203 @@ def initialize():
     signals.append(ts4)
     repeat()
 
-# Calculates green time from how many vehicles are waiting: few vehicles get
-# a short green, many vehicles get a long green, values in between are scaled
-def calculateGreenTime(totalDetected):
-    if totalDetected < lowVehicleThreshold:
-        greenTime = lowGreenTime
-    elif totalDetected > highVehicleThreshold:
-        greenTime = highGreenTime
-    else:
-        span = highVehicleThreshold - lowVehicleThreshold
-        ratio = (totalDetected - lowVehicleThreshold) / float(span)
-        greenTime = round(lowGreenTime + ratio * (highGreenTime - lowGreenTime))
-    return max(defaultMinimum, min(defaultMaximum, int(greenTime)))
 
-# Set time according to how many vehicles are detected waiting for the next signal
+def calculateGreenTime(totalDetected: int) -> int:
+    """Simple two-tier rule: <20 vehicles → 15s green, ≥20 vehicles → 30s green."""
+    if totalDetected >= 20:
+        return 30
+    return 15
+
+
 def setTime():
-    global noOfCars, noOfBikes, noOfBuses, noOfTrucks, noOfRickshaws, noOfLanes
-    noOfCars, noOfBuses, noOfTrucks, noOfRickshaws, noOfBikes = 0,0,0,0,0
-    direction = directionNumbers[nextGreen]
-    totalDetected = count_waiting_near_light(direction, radius=180)
-    greenTime = calculateGreenTime(totalDetected)
-    pushStatus(str(totalDetected) + " vehicles detected near " + direction + ", signal turns green for " + str(greenTime) + " sec.")
-    signals[(currentGreen+1)%(noOfSignals)].green = greenTime
-   
+    """Measure the FULL queue in the next lane (all waiting vehicles,
+    not just those within a small radius) and set an appropriate green time.
+    This is called proactively at the start of every green phase so the
+    30-second override for >20 vehicles always fires correctly."""
+    global noOfCars, noOfBikes, noOfBuses, noOfTrucks, noOfRickshaws
+    noOfCars = noOfBuses = noOfTrucks = noOfRickshaws = noOfBikes = 0
+    d     = directionNumbers[nextGreen]
+    total = count_all_waiting(d)   # count the ENTIRE queue, not just near the line
+    gt    = calculateGreenTime(total)
+    pushStatus(f"{total} vehicles waiting in {d} → green set to {gt}s")
+    signals[(currentGreen + 1) % noOfSignals].green = gt
+
+
+def updateValues():
+    for i in range(noOfSignals):
+        if i == currentGreen:
+            if currentYellow == 0:
+                if signals[i].green > 0:
+                    signals[i].green -= 1
+                signals[i].totalGreenTime += 1
+            else:
+                if signals[i].yellow > 0:
+                    signals[i].yellow -= 1
+        else:
+            if signals[i].red > 0:
+                signals[i].red -= 1
+
+
 def repeat():
     global currentGreen, currentYellow, nextGreen, preemptFlag, preemptDirection, activeEmergencyVehicle
 
-    while(signals[currentGreen].green>0):   # while the timer of current green signal is not zero
-        # If an emergency vehicle is waiting on a different lane, cut this green short
+    # ── Set THIS phase's green time from the FULL queue right now ────────────
+    # Proactive measurement ensures the >20 vehicle → 30s rule always fires,
+    # even after an ambulance clears with yellow=0/green=0/red=0 (the old
+    # detectionTime==5 trigger never fires when red jumps straight to 0).
+    if signals:
+        _q  = count_all_waiting(directionNumbers[currentGreen])
+        _gt = calculateGreenTime(_q)
+        signals[currentGreen].green = _gt
+        pushStatus(f"AI: {_q} waiting in {directionNumbers[currentGreen].upper()} → green = {_gt}s")
+
+        # Safety: if any OTHER lane shows red==0 while we're going green,
+        # snap it back to defaultRed so two lanes never appear green at once.
+        for _i in range(noOfSignals):
+            if _i != currentGreen and signals[_i].red == 0 and currentYellow == 0:
+                signals[_i].red = defaultRed
+
+    # ── Check if we have an active emergency vehicle on this lane ────────────
+    ev = next((v for v in simulation if v.isEmergency and v.crossed == 0 and v.direction_number == currentGreen), None)
+    if ev is not None:
+        signals[currentGreen].green = EMERGENCY_GREEN_CAP
+        pushStatus(f"🚑 AMBULANCE: {directionNumbers[currentGreen].upper()} lane – green held.")
+
+    # ── Green phase ───────────────────────────────────────────────────────────
+    while signals[currentGreen].green > 0:
+        # If preemption requested for a DIFFERENT lane, break immediately to trigger transition
         if preemptFlag and preemptDirection != currentGreen:
             break
+
+        # If an emergency vehicle enters/is in our lane, update its status
+        if ev is None:
+            ev = next((v for v in simulation if v.isEmergency and v.crossed == 0 and v.direction_number == currentGreen), None)
+            if ev is not None:
+                signals[currentGreen].green = EMERGENCY_GREEN_CAP
+                pushStatus(f"🚑 AMBULANCE detected in {directionNumbers[currentGreen].upper()} lane – green held.")
+
+        # If we have an active emergency vehicle, and it has crossed
+        if ev is not None and ev.crossed == 1:
+            pushStatus(f"Ambulance cleared {directionNumbers[currentGreen].upper()} lane. Transitioning to YELLOW to slow traffic...")
+            signals[currentGreen].green  = 0
+            # Do NOT set yellow to 0, so the yellow phase runs normally next
+            activeEmergencyVehicle = None
+            break
+
         load_controls()
         updateValues()
         update_state()
-        if signals[nextGreen].red == detectionTime:
-            setTime()
         wait(1)
 
     isPreempting = preemptFlag and preemptDirection != currentGreen
 
-    currentYellow = 1   # set yellow signal on
-    # reset stop coordinates of lanes and vehicles 
-    for i in range(0,3):
-        stops[directionNumbers[currentGreen]][i] = defaultStop[directionNumbers[currentGreen]]
-        for vehicle in vehicles[directionNumbers[currentGreen]][i]:
-            vehicle.stop = defaultStop[directionNumbers[currentGreen]]
+    # ── Yellow phase ──────────────────────────────────────────────────────────
+    # Only run yellow phase if it wasn't skipped (i.e. if yellow > 0)
+    if signals[currentGreen].yellow > 0:
+        currentYellow = 1
+        for i in range(3):
+            stops[directionNumbers[currentGreen]][i] = defaultStop[directionNumbers[currentGreen]]
+            for v in vehicles[directionNumbers[currentGreen]][i]:
+                v.stop = defaultStop[directionNumbers[currentGreen]]
 
-    # Shorten the yellow phase when an emergency vehicle is waiting, so the
-    # preempted lane clears out and hands over to the emergency lane fast
-    if isPreempting:
-        signals[currentGreen].yellow = min(signals[currentGreen].yellow, shortYellowOnPreempt)
+        if isPreempting:
+            signals[currentGreen].yellow = min(signals[currentGreen].yellow, SHORT_YELLOW_PREEMPT)
 
-    while(signals[currentGreen].yellow>0):  # while the timer of current yellow signal is not zero
-        load_controls()
-        updateValues()
-        update_state()
-        time.sleep(1)
-    currentYellow = 0   # set yellow signal off
-    
-    # reset all signal times of current signal to default times
-    signals[currentGreen].green = defaultGreen
+        while signals[currentGreen].yellow > 0:
+            load_controls()
+            updateValues()
+            update_state()
+            wait(1)
+        currentYellow = 0
+
+    # Reset this signal's parameters to defaults for the next cycle
+    signals[currentGreen].green  = defaultGreen
     signals[currentGreen].yellow = defaultYellow
-    signals[currentGreen].red = defaultRed
+    signals[currentGreen].red    = defaultRed
 
+    # ── Decide next green ─────────────────────────────────────────────────────
     with preemptLock:
         if preemptFlag:
-            # Hand the green straight to the emergency lane.
-            # The green stays on until the EV has fully crossed the stop line
-            # (checked every second), with emergencyGreenTime as a safety cap.
             currentGreen = preemptDirection
             signals[currentGreen].red = 0
-            ev = activeEmergencyVehicle  # capture reference before clearing flag
-            preemptFlag = False
+            preemptFlag  = False
             preemptDirection = None
         else:
-            ev = None
-            currentGreen = nextGreen  # set next signal as green signal
+            currentGreen = nextGreen
 
-    if ev is not None:
-        # Emergency green: hold green until EV crosses or cap is reached
-        signals[currentGreen].green = emergencyGreenTime
-        pushStatus(directionNumbers[currentGreen].upper() + " signal is now GREEN – emergency vehicle clearing.")
-        while signals[currentGreen].green > 0:
-            load_controls()
-            updateValues()
-            update_state()
-            # Stop holding once the emergency vehicle has crossed
-            if ev.crossed == 1:
-                pushStatus("Emergency vehicle cleared " + directionNumbers[currentGreen].upper() + " lane. Resuming normal signal.")
-                signals[currentGreen].green = 0  # end green immediately
-                activeEmergencyVehicle = None
-                break
-            wait(1)
-    else:
-        pushStatus(directionNumbers[currentGreen].upper() + " signal is now GREEN for " + str(signals[currentGreen].green) + " sec.")
-        while signals[currentGreen].green > 0:
-            if preemptFlag and preemptDirection != currentGreen:
-                break
-            load_controls()
-            updateValues()
-            update_state()
-            if signals[nextGreen].red == detectionTime:
-                setTime()
-            wait(1)
+    nextGreen = (currentGreen + 1) % noOfSignals
+    signals[nextGreen].red = signals[currentGreen].yellow + signals[currentGreen].green
+    repeat()
 
-    nextGreen = (currentGreen+1)%noOfSignals    # set next green signal
-    signals[nextGreen].red = signals[currentGreen].yellow+signals[currentGreen].green    # set the red time of next to next signal as (yellow time + green time) of next signal
-    repeat()     
 
-# Spawns one emergency vehicle every `emergencySpawnInterval` seconds from a
-# random direction/lane, and immediately requests a signal preemption so that
-# lane gets green as fast as the simulation loop allows.
-def generateEmergencyVehicles():
-    while(True):
-        time.sleep(emergencySpawnInterval)
-        direction_number = random.randint(0, noOfSignals-1)
-        lane_number = random.randint(1, 2)   # spawn in a car/through lane, not the bike lane
-        ev = Vehicle(lane_number, 'car', direction_number, directionNumbers[direction_number], 0, is_emergency=True)
-        emergencyVehicles.append(ev)
-        requestEmergencyPreempt(direction_number, ev)
-
-# Requests that `direction_number` be given the next green as soon as possible.
-# `ev` is the emergency Vehicle object that triggered this preempt.
-def requestEmergencyPreempt(direction_number, ev=None):
+# ─────────────────────────────────────────────────────────────────────────────
+# Emergency / ambulance preemption
+# ─────────────────────────────────────────────────────────────────────────────
+def requestEmergencyPreempt(direction_number: int, ev=None):
     global preemptFlag, preemptDirection, activeEmergencyVehicle
     with preemptLock:
-        # Only raise a request if that lane isn't already the active green
         if not (direction_number == currentGreen and currentYellow == 0):
-            preemptFlag = True
-            preemptDirection = direction_number
+            preemptFlag            = True
+            preemptDirection       = direction_number
             activeEmergencyVehicle = ev
-    pushStatus("Emergency detected at " + directionNumbers[direction_number] + ", holding green until vehicle clears.")
+    pushStatus(f"🚑 Ambulance incoming at {directionNumbers[direction_number].upper()} – green held.")
 
-# Update values of the signal timers after every second
-def updateValues():
-    for i in range(0, noOfSignals):
-        if(i==currentGreen):
-            if(currentYellow==0):
-                if(signals[i].green>0):
-                    signals[i].green-=1
-                signals[i].totalGreenTime+=1
-            else:
-                if(signals[i].yellow>0):
-                    signals[i].yellow-=1
-        else:
-            if(signals[i].red>0):
-                signals[i].red-=1
 
-# Generating vehicles in the simulation
+def generateEmergencyVehicles():
+    """Thread: spawn an ambulance every AMBULANCE_INTERVAL seconds."""
+    while True:
+        time.sleep(AMBULANCE_INTERVAL)
+        dn = random.randint(0, noOfSignals - 1)
+        ln = random.randint(1, 2)
+        ev = Vehicle(ln, 'ambulance', dn, directionNumbers[dn], 0, is_emergency=True)
+        emergencyVehicles.append(ev)
+        requestEmergencyPreempt(dn, ev)
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Vehicle generator & simulation timer
+# ─────────────────────────────────────────────────────────────────────────────
 def generateVehicles():
-    while(True):
-        vehicle_type = random.randint(0,4)
-        if(vehicle_type==4):
-            lane_number = 0
-        else:
-            lane_number = random.randint(0,1) + 1
-        will_turn = 0
-        if(lane_number==2):
-            temp = random.randint(0,4)
-            if(temp<=2):
-                will_turn = 1
-            elif(temp>2):
-                will_turn = 0
-        temp = random.randint(0,999)
-        direction_number = 0
-        a = [400,800,900,1000]
-        if(temp<a[0]):
-            direction_number = 0
-        elif(temp<a[1]):
-            direction_number = 1
-        elif(temp<a[2]):
-            direction_number = 2
-        elif(temp<a[3]):
-            direction_number = 3
-        Vehicle(lane_number, vehicleTypes[vehicle_type], direction_number, directionNumbers[direction_number], will_turn)
+    while True:
+        vt = random.randint(0, 4)
+        ln = 0 if vt == 4 else random.randint(1, 2)
+        wt = 0
+        if ln == 2:
+            wt = 1 if random.randint(0, 4) <= 2 else 0
+        tmp = random.randint(0, 999)
+        dn  = 0
+        for threshold, num in zip([400, 800, 900, 1000], [0, 1, 2, 3]):
+            if tmp < threshold:
+                dn = num
+                break
+        Vehicle(ln, vehicleTypes[vt], dn, directionNumbers[dn], wt)
         time.sleep(0.75)
 
+
 def simulationTime():
-    global timeElapsed, simTime
-    while(True):
+    global timeElapsed
+    while True:
         timeElapsed += 1
         time.sleep(1)
-        if(timeElapsed==simTime):
-            totalVehicles = 0
-            print('Lane-wise Vehicle Counts')
+        if timeElapsed == simTime:
+            total = 0
+            print("\nLane-wise Vehicle Counts")
             for i in range(noOfSignals):
-                print('Lane',i+1,':',vehicles[directionNumbers[i]]['crossed'])
-                totalVehicles += vehicles[directionNumbers[i]]['crossed']
-            print('Total vehicles passed: ',totalVehicles)
-            print('Total time passed: ',timeElapsed)
-            print('No. of vehicles passed per unit time: ',(float(totalVehicles)/float(timeElapsed)))
-            os._exit(1)
-    
+                c = vehicles[directionNumbers[i]]['crossed']
+                print(f"  Lane {i+1} ({directionNumbers[i]}): {c}")
+                total += c
+            print(f"Total vehicles passed : {total}")
+            print(f"Total time            : {timeElapsed}s")
+            print(f"Vehicles/sec          : {total / timeElapsed:.3f}")
+            os._exit(0)
 
-def wrapText(text, font, maxWidth):
-    """Splits text into lines that each fit within maxWidth pixels for the given font."""
-    words = text.split(' ')
-    lines = []
-    current = ''
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Rendering helpers
+# ─────────────────────────────────────────────────────────────────────────────
+def wrapText(text: str, font, maxWidth: int):
+    words, lines, current = text.split(' '), [], ''
     for word in words:
         candidate = (current + ' ' + word).strip()
         if font.size(candidate)[0] <= maxWidth:
@@ -800,230 +949,295 @@ def wrapText(text, font, maxWidth):
         lines.append(current)
     return lines
 
-# Draws the entire right-hand sidebar: per-direction signal state + detected
-# count, an emergency alert box, elapsed time, and a live feed of recent events
-def renderDashboard(screen):
+
+def renderDashboard(screen: pygame.Surface):
     panelX = roadWidth
-    panelWidth = dashboardWidth
+    pw     = dashWidth
 
-    pygame.draw.rect(screen, panelBg, (panelX, 0, panelWidth, screenHeight))
+    pygame.draw.rect(screen, panelBg, (panelX, 0, pw, screenHeight))
 
-    title = titleFont.render("LIVE TRAFFIC STATUS", True, textColor)
-    screen.blit(title, (panelX + 20, 15))
-    pygame.draw.line(screen, borderColor, (panelX + 20, 45), (panelX + panelWidth - 20, 45), 2)
+    # Title
+    title = titleFont.render("URBANFLOW AI — LIVE STATUS", True, (100, 200, 255))
+    screen.blit(title, (panelX + 10, 10))
+    pygame.draw.line(screen, borderColor, (panelX + 10, 40), (panelX + pw - 10, 40), 1)
 
-    rowHeight = 100
-    rowTop = 60
+    # Signal rows
+    rowH   = 88
+    rowTop = 50
     for i in range(noOfSignals):
-        rowY = rowTop + i * rowHeight
-        pygame.draw.rect(screen, rowBg, (panelX + 15, rowY, panelWidth - 30, rowHeight - 12), border_radius=6)
+        ry = rowTop + i * rowH
+        pygame.draw.rect(screen, rowBg, (panelX + 10, ry, pw - 20, rowH - 8), border_radius=5)
 
         if i == currentGreen:
             if currentYellow == 1:
-                state, remaining, stateKey = "YELLOW", signals[i].yellow, 'yellow'
+                st, rem, sk = "YELLOW", signals[i].yellow, 'yellow'
             else:
-                state, remaining, stateKey = "GREEN", signals[i].green, 'green'
+                st, rem, sk = "GREEN", signals[i].green, 'green'
         else:
-            state, remaining, stateKey = "RED", signals[i].red, 'red'
-        remaining = max(0, remaining)
+            st, rem, sk = "RED", signals[i].red, 'red'
 
-        pygame.draw.circle(screen, stateColors[stateKey], (panelX + 32, rowY + 20), 8)
+        pygame.draw.circle(screen, stateColors[sk], (panelX + 24, ry + 18), 9)
+        screen.blit(nameFont.render(directionNumbers[i].upper(), True, textColor), (panelX + 40, ry + 6))
+        screen.blit(uiFont.render(f"{st}  {max(0,rem)}s left", True, mutedColor), (panelX + 40, ry + 32))
 
-        nameLabel = nameFont.render(directionNumbers[i].upper(), True, textColor)
-        screen.blit(nameLabel, (panelX + 48, rowY + 8))
+        wc = count_all_waiting(directionNumbers[i])
+        cc = vehicles[directionNumbers[i]]['crossed']
+        screen.blit(uiFont.render(f"Waiting: {wc}  Crossed: {cc}", True, mutedColor), (panelX + 40, ry + 54))
 
-        stateLabel = uiFont.render(state + " - " + str(remaining) + "s left", True, mutedColor)
-        screen.blit(stateLabel, (panelX + 48, rowY + 38))
-
-        waitingCount = 0
-        for laneIdx in range(0, 3):
-            for v in vehicles[directionNumbers[i]][laneIdx]:
-                if v.crossed == 0:
-                    waitingCount += 1
-        countLabel = uiFont.render("Detected: " + str(waitingCount) + " vehicles", True, mutedColor)
-        screen.blit(countLabel, (panelX + 48, rowY + 62))
-
-    # Emergency alert box
-    emergencyY = rowTop + noOfSignals * rowHeight + 5
-    isEmergencyActive = preemptFlag or any(v.isEmergency and v.crossed == 0 for v in simulation)
-    if isEmergencyActive:
-        pygame.draw.rect(screen, stateColors['red'], (panelX + 15, emergencyY, panelWidth - 30, 40), border_radius=6)
-        if preemptFlag and preemptDirection is not None:
-            msg = "EMERGENCY: " + directionNumbers[preemptDirection].upper() + " - priority green"
-        else:
-            msg = "EMERGENCY VEHICLE CROSSING"
-        emergencyLabel = uiFont.render(msg, True, white)
-        screen.blit(emergencyLabel, (panelX + 25, emergencyY + 10))
+    # Emergency alert
+    ey = rowTop + noOfSignals * rowH + 4
+    isEmergency = preemptFlag or any(v.isEmergency and v.crossed == 0 for v in simulation)
+    if isEmergency:
+        pygame.draw.rect(screen, (160, 30, 30), (panelX + 10, ey, pw - 20, 38), border_radius=5)
+        msg = (f"🚑 AMBULANCE: {directionNumbers[preemptDirection].upper()} – priority green"
+               if preemptFlag and preemptDirection is not None else "🚑 AMBULANCE CROSSING")
+        screen.blit(uiFont.render(msg, True, WHITE), (panelX + 18, ey + 10))
     else:
-        pygame.draw.rect(screen, rowBg, (panelX + 15, emergencyY, panelWidth - 30, 40), border_radius=6)
-        okLabel = uiFont.render("No emergency vehicles active", True, mutedColor)
-        screen.blit(okLabel, (panelX + 25, emergencyY + 10))
+        pygame.draw.rect(screen, rowBg, (panelX + 10, ey, pw - 20, 38), border_radius=5)
+        screen.blit(uiFont.render("No emergency vehicles", True, mutedColor), (panelX + 18, ey + 10))
 
     # Elapsed time
-    elapsedY = emergencyY + 55
-    elapsedLabel = uiFont.render("Elapsed: " + str(timeElapsed) + " / " + str(simTime) + " sec", True, textColor)
-    screen.blit(elapsedLabel, (panelX + 20, elapsedY))
+    ely = ey + 48
+    screen.blit(uiFont.render(f"Elapsed: {timeElapsed} / {simTime} s", True, textColor), (panelX + 14, ely))
 
-    # Live updates feed
-    logTop = elapsedY + 35
-    pygame.draw.line(screen, borderColor, (panelX + 20, logTop), (panelX + panelWidth - 20, logTop), 2)
-    logTitle = uiFont.render("Live Updates", True, textColor)
-    screen.blit(logTitle, (panelX + 20, logTop + 8))
-
+    # Live log
+    logTop = ely + 30
+    pygame.draw.line(screen, borderColor, (panelX + 10, logTop), (panelX + pw - 10, logTop), 1)
+    screen.blit(uiFont.render("Live Updates", True, textColor), (panelX + 14, logTop + 6))
     with statusLogLock:
-        recentMessages = list(statusLog)[-5:]
-
-    lineY = logTop + 34
-    maxLineY = screenHeight - 20
-    for msg in reversed(recentMessages):
-        for line in wrapText(msg, logFont, panelWidth - 40):
-            if lineY > maxLineY:
+        msgs = list(statusLog)[-5:]
+    lineY  = logTop + 28
+    maxY   = screenHeight - 10
+    for msg in reversed(msgs):
+        for line in wrapText(msg, logFont, pw - 30):
+            if lineY > maxY:
                 break
-            lineLabel = logFont.render(line, True, mutedColor)
-            screen.blit(lineLabel, (panelX + 20, lineY))
-            lineY += 18
+            screen.blit(logFont.render(line, True, mutedColor), (panelX + 14, lineY))
+            lineY += 17
 
-# Positions (x, y) where the vehicle-count badge is drawn for each direction,
-# placed just outside the stop line on the road so it is always visible.
-_countBadgePos = {
-    'right': (440, 350),   # to the left of the right-lane stop line
-    'down':  (680, 175),   # above the down-lane stop line
-    'left':  (870, 460),   # to the right of the left-lane stop line
-    'up':    (720, 590),   # below the up-lane stop line
+
+# Badge positions near each stop line
+_badgePos = {
+    'right': (440, 350), 'down': (680, 175),
+    'left':  (870, 460), 'up':   (720, 590),
 }
-_countFont = pygame.font.Font(None, 22)
-_countTitleFont = pygame.font.Font(None, 20)
 
 
-def renderVehicleCounts(screen):
-    """Draws a small badge on the road near each stop line showing the
-    number of vehicles waiting and the total that have already crossed."""
-    for i, direction in directionNumbers.items():
-        waiting = sum(
-            1 for laneIdx in range(3)
-            for v in vehicles[direction][laneIdx]
-            if v.crossed == 0
-        )
-        crossed = vehicles[direction]['crossed']
-        total = waiting + crossed
-
-        bx, by = _countBadgePos[direction]
+def renderVehicleCounts(screen: pygame.Surface):
+    """Draw a badge near each stop line showing waiting / crossed counts."""
+    for i, d in directionNumbers.items():
+        wc = count_all_waiting(d)
+        cc = vehicles[d]['crossed']
+        bx, by = _badgePos[d]
         bw, bh = 118, 52
-        # semi-transparent dark background
         badge = pygame.Surface((bw, bh), pygame.SRCALPHA)
         badge.fill((15, 17, 25, 185))
         screen.blit(badge, (bx, by))
-
-        # direction label (small, muted)
-        dirLabel = _countTitleFont.render(direction.upper(), True, (160, 165, 180))
-        screen.blit(dirLabel, (bx + 5, by + 4))
-
-        # waiting count (coloured: orange/green depending on severity)
-        waitColor = (255, 165, 60) if waiting > 5 else (100, 220, 130)
-        waitLabel = _countFont.render(f"Waiting : {waiting}", True, waitColor)
-        screen.blit(waitLabel, (bx + 5, by + 20))
-
-        # crossed count (always green-ish)
-        crossLabel = _countFont.render(f"Crossed : {crossed}", True, (100, 200, 255))
-        screen.blit(crossLabel, (bx + 5, by + 36))
+        screen.blit(countTitleFont.render(d.upper(), True, (150, 155, 172)), (bx + 4, by + 3))
+        wc_col = (255, 150, 50) if wc > 5 else (90, 210, 120)
+        screen.blit(countFont.render(f"Waiting: {wc}", True, wc_col), (bx + 4, by + 18))
+        screen.blit(countFont.render(f"Crossed: {cc}", True, (90, 190, 255)), (bx + 4, by + 34))
 
 
+def renderAmbulances(screen: pygame.Surface):
+    """Draw a blue+white border around each on-road ambulance."""
+    for v in simulation:
+        if v.isEmergency:
+            r = v.currentImage.get_rect(topleft=(int(v.x), int(v.y)))
+            pygame.draw.rect(screen, (0, 100, 255), r, 3)
+            pygame.draw.rect(screen, (255, 255, 255), r.inflate(-4, -4), 1)
+            # Blinking siren flash
+            if int(time.time() * 5) % 2 == 0:
+                flash_surf = pygame.Surface((r.width, r.height), pygame.SRCALPHA)
+                flash_surf.fill((0, 80, 255, 40))
+                screen.blit(flash_surf, r.topleft)
+
+
+def renderAccident(screen: pygame.Surface):
+    """Render the crash: two real car sprites rotating into each other + sparks."""
+    if not accident_active or accident_position == (0, 0):
+        return
+
+    cx, cy = accident_position
+    now    = time.time()
+    flash  = int(now * 6) % 2 == 0
+    elapsed_frac = 1.0 - max(0.0, accident_end_time - now) / ACCIDENT_DURATION
+
+    # ── Two real car sprites at crash angles ────────────────────────────────
+    # Car 1 (red-tinted) skids from the left at ~20°
+    # Car 2 (blue-tinted) comes from a perpendicular angle at ~-60°
+    # The overlap grows slightly over time to simulate the impact moment.
+    overlap = int(elapsed_frac * 18)   # cars crunch into each other over time
+
+    def _blit_car(img, cx, cy, angle_deg, tint_color):
+        """Rotate `img` by angle_deg, apply tint, blit centred at (cx, cy)."""
+        if img is None:
+            return
+        rotated = pygame.transform.rotate(img, angle_deg)
+        # Apply a colour tint to distinguish the two vehicles
+        tint = pygame.Surface(rotated.get_size(), pygame.SRCALPHA)
+        tint.fill((*tint_color, 140))
+        blended = rotated.copy()
+        blended.blit(tint, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        rx = cx - blended.get_width()  // 2
+        ry = cy - blended.get_height() // 2
+        screen.blit(blended, (rx, ry))
+
+    # car 1 — coming from the left, angled 20°
+    _blit_car(_crash_car_orig,  cx - 22 + overlap, cy - 6,   20,  (255,  80,  80))
+    # car 2 — coming from the right/top, angled -150° (head-on)
+    _blit_car(_crash_car_orig2, cx + 22 - overlap, cy + 6,  160,  ( 80, 140, 255))
+
+    # ── Impact flash circle at contact point ───────────────────────────────
+    if elapsed_frac < 0.35:
+        flash_r = int(18 * (1 - elapsed_frac / 0.35))
+        flash_col = (255, 220, 60) if flash else (255, 120, 0)
+        pygame.draw.circle(screen, flash_col, (cx, cy), flash_r)
+
+    # ── Red warning box ────────────────────────────────────────────────────
+    bw, bh = 190, 72
+    box_surf = pygame.Surface((bw, bh), pygame.SRCALPHA)
+    box_surf.fill((200, 0, 0, 80 if flash else 35))
+    screen.blit(box_surf, (cx - bw // 2, cy - bh // 2 - 14))
+    pygame.draw.rect(screen, (255, 0, 0) if flash else (140, 0, 0),
+                     (cx - bw//2, cy - bh//2 - 14, bw, bh), 2, border_radius=6)
+
+    # ── Labels ─────────────────────────────────────────────────────────────
+    lbl = titleFont.render("ACCIDENT DETECTED", True, (255, 230, 40))
+    screen.blit(lbl, (cx - lbl.get_width() // 2, cy - bh // 2 - 12))
+    rem = max(0, int(accident_end_time - now))
+    sub = uiFont.render(f"AI ALERT — clears in {rem}s", True, (255, 255, 255))
+    screen.blit(sub, (cx - sub.get_width() // 2, cy + bh // 2 - 22))
+
+    # ── Sparks / debris ────────────────────────────────────────────────────
+    with accident_lock:
+        to_remove = []
+        for s in accident_sparks:
+            s[0] += s[2]
+            s[1] += s[3]
+            s[3] += 0.18          # gravity
+            s[2] *= 0.90          # air friction
+            s[4] += 1             # age
+            if s[4] >= s[5]:
+                to_remove.append(s)
+                continue
+            frac = s[4] / s[5]
+            r = max(1, int(4 * (1 - frac)))
+            # Orange-yellow sparks fade to dark red
+            col = (255, max(0, int(200 * (1 - frac))), 0)
+            try:
+                pygame.draw.circle(screen, col, (int(s[0]), int(s[1])), r)
+            except Exception:
+                pass
+        for s in to_remove:
+            if s in accident_sparks:
+                accident_sparks.remove(s)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────────────────────────────────────
 def main():
+    global simulation, signalFont, titleFont, nameFont, uiFont, logFont
+    global countFont, countTitleFont, alarmSound
 
     args = parse_args()
     setup_dashboard(args)
 
     pygame.init()
-    global simulation
+    pygame.mixer.init()
     simulation = pygame.sprite.Group()
 
-    thread4 = threading.Thread(name="simulationTime", target=simulationTime, args=())
-    thread4.daemon = True
-    thread4.start()
+    # Fonts
+    signalFont     = pygame.font.Font(None, 30)
+    titleFont      = pygame.font.Font(None, 28)
+    nameFont       = pygame.font.Font(None, 26)
+    uiFont         = pygame.font.Font(None, 22)
+    logFont        = pygame.font.Font(None, 19)
+    countFont      = pygame.font.Font(None, 21)
+    countTitleFont = pygame.font.Font(None, 19)
 
-    thread2 = threading.Thread(name="initialization", target=initialize, args=())
-    thread2.daemon = True
-    thread2.start()
+    # Alarm sound
+    if ALARM_WAV.exists():
+        try:
+            alarmSound = pygame.mixer.Sound(str(ALARM_WAV))
+            alarmSound.set_volume(0.8)
+        except Exception as e:
+            print(f"Could not load alarm: {e}")
 
-    screenSize = (screenWidth, screenHeight)
+    # Threads
+    for name, target in [
+        ("simulationTime",        simulationTime),
+        ("initialization",        initialize),
+        ("generateVehicles",      generateVehicles),
+        ("generateEmergency",     generateEmergencyVehicles),
+    ]:
+        t = threading.Thread(name=name, target=target, daemon=True)
+        t.start()
 
-    # Setting background image i.e. image of intersection
+    # Screen
     background = pygame.image.load('images/mod_int.png')
-
-    screen = None
     if not headless:
-        screen = pygame.display.set_mode(screenSize)
-        pygame.display.set_caption("SIMULATION")
+        screen = pygame.display.set_mode((screenWidth, screenHeight))
+        pygame.display.set_caption("UrbanFlow AI — Traffic Simulation")
+    else:
+        screen = None
 
-    # Loading signal images
-    redSignal = pygame.image.load('images/signals/red.png')
+    redSignal    = pygame.image.load('images/signals/red.png')
     yellowSignal = pygame.image.load('images/signals/yellow.png')
-    greenSignal = pygame.image.load('images/signals/green.png')
+    greenSignal  = pygame.image.load('images/signals/green.png')
 
-    thread3 = threading.Thread(name="generateVehicles", target=generateVehicles, args=())
-    thread3.daemon = True
-    thread3.start()
+    pushStatus("Simulation started. Ambulance every 90s.")
 
-    thread5 = threading.Thread(name="generateEmergencyVehicles", target=generateEmergencyVehicles, args=())
-    thread5.daemon = True
-    thread5.start()
-
-    pushStatus("Simulation started.")
+    clock = pygame.time.Clock()
 
     while True:
         if not headless:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
+                    pygame.quit()
                     sys.exit()
-            screen.blit(background, (0, 0))   # display background in simulation
+            screen.blit(background, (0, 0))
 
-        for i in range(0, noOfSignals):  # display signal and set timer according to current status: green, yellow, or red
-            if not headless:
+        # Signal images + timers
+        if not headless and signals:
+            for i in range(noOfSignals):
                 if i == currentGreen:
                     if currentYellow == 1:
-                        if signals[i].yellow == 0:
-                            signals[i].signalText = "STOP"
-                        else:
-                            signals[i].signalText = signals[i].yellow
+                        signals[i].signalText = signals[i].yellow if signals[i].yellow > 0 else "STOP"
                         screen.blit(yellowSignal, signalCoods[i])
                     else:
-                        if signals[i].green == 0:
-                            signals[i].signalText = "SLOW"
-                        else:
-                            signals[i].signalText = signals[i].green
+                        signals[i].signalText = signals[i].green if signals[i].green > 0 else "SLOW"
                         screen.blit(greenSignal, signalCoods[i])
                 else:
                     if signals[i].red <= 10:
-                        if signals[i].red == 0:
-                            signals[i].signalText = "GO"
-                        else:
-                            signals[i].signalText = signals[i].red
+                        signals[i].signalText = signals[i].red if signals[i].red > 0 else "GO"
                     else:
                         signals[i].signalText = "---"
                     screen.blit(redSignal, signalCoods[i])
 
-        signalTexts = ["", "", "", ""]
-        if not headless:
-            for i in range(0, noOfSignals):
-                signalTexts[i] = signalFont.render(str(signals[i].signalText), True, white, black)
-                screen.blit(signalTexts[i], signalTimerCoods[i])
+            for i in range(noOfSignals):
+                txt = signalFont.render(str(signals[i].signalText), True, (255, 255, 255), BLACK)
+                screen.blit(txt, signalTimerCoods[i])
 
-        # display the vehicles
-        for vehicle in simulation:
+        # Vehicles
+        for v in simulation:
             if not headless:
-                screen.blit(vehicle.currentImage, [vehicle.x, vehicle.y])
-                if vehicle.isEmergency:
-                    rect = vehicle.currentImage.get_rect(topleft=(vehicle.x, vehicle.y))
-                    pygame.draw.rect(screen, red, rect, 3)
-            vehicle.move()
+                screen.blit(v.currentImage, (int(v.x), int(v.y)))
+            v.move()
 
         if not headless:
+            # Ambulance border highlight
+            renderAmbulances(screen)
+            # Sidebar
             renderDashboard(screen)
+            # Count badges
             renderVehicleCounts(screen)
-            pygame.display.update()
-            time.sleep(0.02)
+
+            pygame.display.flip()
+            clock.tick(30)
         else:
-            time.sleep(0.05)
+            time.sleep(0.033)
 
 
 if __name__ == "__main__":
