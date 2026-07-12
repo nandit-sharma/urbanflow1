@@ -1218,7 +1218,6 @@ elif page == "Controls":
 # ─────────────────────────────────────────────────────────────────────────────
 # Auto-refresh
 # ─────────────────────────────────────────────────────────────────────────────
-_write_ctrl()
 if st.session_state.get("ar_toggle", True) and _running() and not st.session_state.sim_paused and page != "Controls":
     time.sleep(1.0)
     st.rerun()

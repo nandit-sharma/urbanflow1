@@ -340,6 +340,19 @@ def load_controls():
     if ctrl.get("load_model", False):
         pushStatus("Dashboard: model load requested (simulated).")
 
+    # Clear one-shot trigger commands so they are consumed once
+    modified = False
+    for k in ("trigger_emergency", "trigger_accident", "stop_accident", "trigger_alarm", "stop_alarm"):
+        if ctrl.get(k, False):
+            ctrl[k] = False
+            modified = True
+    if modified:
+        try:
+            with open(CONTROL_FILE, "w", encoding="utf-8") as f:
+                json.dump(ctrl, f)
+        except Exception:
+            pass
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Utility wait() — respects sim_speed and sim_paused
