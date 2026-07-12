@@ -90,11 +90,22 @@ html, body, [data-testid="stAppViewContainer"] {
 }
 
 #MainMenu, footer, header { visibility:hidden; }
-.block-container { padding-top:1.5rem !important; padding-bottom:2rem !important; }
-::-webkit-scrollbar { width:5px; height:5px; }
-::-webkit-scrollbar-track { background:#060810; }
-::-webkit-scrollbar-thumb { background:#1e2748; border-radius:3px; }
-[data-testid="stTab"] { font-weight:600 !important; font-size:.88rem !important; }
+/* Radio sidebar styling */
+[data-testid="stSidebar"] [data-testid="stRadio"] > div {
+    gap: 8px !important;
+}
+[data-testid="stSidebar"] [data-testid="stRadio"] label {
+    background: #0f162d !important;
+    border: 1px solid #1e2952 !important;
+    border-radius: 10px !important;
+    padding: 10px 14px !important;
+    cursor: pointer !important;
+    transition: all 0.2s ease !important;
+}
+[data-testid="stSidebar"] [data-testid="stRadio"] label:hover {
+    border-color: #38bdf8 !important;
+    background: #151f42 !important;
+}
 </style>""", unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -232,7 +243,14 @@ def _retrain_with_live(live_df):
 # ─────────────────────────────────────────────────────────────────────────────
 def _running():
     p = st.session_state.get("sim_process")
-    return p is not None and p.poll() is None
+    if p is not None and p.poll() is None:
+        return True
+    if STATE_FILE.exists():
+        try:
+            return (time.time() - STATE_FILE.stat().st_mtime) < 5.0
+        except Exception:
+            pass
+    return False
 
 def _write_ctrl():
     ctrl = {
@@ -506,14 +524,22 @@ with st.sidebar:
     </div>""", unsafe_allow_html=True)
     st.markdown("---")
 
-    if "page" not in st.session_state:
-        st.session_state.page = "Overview"
+    PAGES_MAP = {
+        "🏠 Overview": "Overview",
+        "🗺️ Live Simulation & Analytics": "SimAnalytics",
+        "🧠 Live Forecaster": "Forecaster",
+        "⚙️ Controls": "Controls",
+    }
+    if "nav_radio" not in st.session_state:
+        st.session_state["nav_radio"] = "🏠 Overview"
 
-    for icon_name, key in PAGES:
-        active = st.session_state.page == key
-        if st.button(icon_name, key=f"nav_{key}", use_container_width=True,
-                     type="primary" if active else "secondary"):
-            st.session_state.page = key
+    nav_selection = st.radio(
+        "Navigation",
+        list(PAGES_MAP.keys()),
+        key="nav_radio",
+        label_visibility="collapsed"
+    )
+    st.session_state.page = PAGES_MAP[nav_selection]
 
     st.markdown("---")
 
@@ -1133,7 +1159,7 @@ elif page == "Controls":
     with c2:
         sh("🚨 Emergency Vehicle Inject")
         st.write("Spawn an emergency vehicle in a random lane. The AI will detect it, preempt the signal, and hold green until it clears.")
-        if st.button("🚨 Inject Emergency Vehicle", use_container_width=True, type="primary", disabled=not _running()):
+        if st.button("🚨 Inject Emergency Vehicle", use_container_width=True, type="primary"):
             with st.spinner("Spawning EV…"):
                 _pulse_emergency()
                 st.toast("Emergency vehicle injected!")
@@ -1193,6 +1219,6 @@ elif page == "Controls":
 # Auto-refresh
 # ─────────────────────────────────────────────────────────────────────────────
 _write_ctrl()
-if st.session_state.get("ar_toggle", True) and _running() and not st.session_state.sim_paused:
+if st.session_state.get("ar_toggle", True) and _running() and not st.session_state.sim_paused and page != "Controls":
     time.sleep(1.0)
     st.rerun()
