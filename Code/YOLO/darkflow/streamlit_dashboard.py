@@ -128,6 +128,7 @@ _DEFAULTS = {
     "ml_time_history": [],
     "last_state_tick": -1,
     "online_training_active": True,
+    "blocked_lanes": {"right": False, "down": False, "left": False, "up": False},
 }
 for k, v in _DEFAULTS.items():
     if k not in st.session_state:
@@ -153,6 +154,21 @@ def _fig(title="", h=290, **kw):
         height=h, **_PL,
     )
     return fig
+
+def _autoplay_audio(file_path):
+    import base64
+    try:
+        with open(file_path, "rb") as f:
+            data = f.read()
+        b64 = base64.b64encode(data).decode()
+        md = f"""
+            <audio autoplay loop style="display:none;">
+                <source src="data:audio/mp3;base64,{b64}" type="audio/mp3">
+            </audio>
+            """
+        st.markdown(md, unsafe_allow_html=True)
+    except Exception as e:
+        st.error(f"Error playing audio: {e}")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ML Engine — Random Forest Forecaster
@@ -224,8 +240,72 @@ def _write_ctrl():
         "speed":             st.session_state.sim_speed,
         "trigger_emergency": st.session_state.trigger_emergency,
         "trigger_accident":  False,
+        "blocked_lanes":     st.session_state.blocked_lanes,
         "save_model":        False,
         "load_model":        False,
+    }
+    try:
+        with open(CONTROL_FILE, "w", encoding="utf-8") as f:
+            json.dump(ctrl, f)
+    except Exception:
+        pass
+
+def _send_alarm(lane: str):
+    ctrl = {
+        "paused":            st.session_state.sim_paused,
+        "speed":             st.session_state.sim_speed,
+        "trigger_emergency": st.session_state.trigger_emergency,
+        "trigger_accident":  False,
+        "blocked_lanes":     st.session_state.blocked_lanes,
+        "trigger_alarm":     True,
+        "stop_alarm":        False,
+        "alarm_lane":        lane,
+    }
+    try:
+        with open(CONTROL_FILE, "w", encoding="utf-8") as f:
+            json.dump(ctrl, f)
+    except Exception:
+        pass
+
+def _stop_alarm():
+    ctrl = {
+        "paused":            st.session_state.sim_paused,
+        "speed":             st.session_state.sim_speed,
+        "trigger_emergency": st.session_state.trigger_emergency,
+        "trigger_accident":  False,
+        "blocked_lanes":     st.session_state.blocked_lanes,
+        "trigger_alarm":     False,
+        "stop_alarm":        True,
+    }
+    try:
+        with open(CONTROL_FILE, "w", encoding="utf-8") as f:
+            json.dump(ctrl, f)
+    except Exception:
+        pass
+
+def _trigger_accident():
+    ctrl = {
+        "paused":            st.session_state.sim_paused,
+        "speed":             st.session_state.sim_speed,
+        "trigger_emergency": st.session_state.trigger_emergency,
+        "trigger_accident":  True,
+        "stop_accident":     False,
+        "blocked_lanes":     st.session_state.blocked_lanes,
+    }
+    try:
+        with open(CONTROL_FILE, "w", encoding="utf-8") as f:
+            json.dump(ctrl, f)
+    except Exception:
+        pass
+
+def _stop_accident():
+    ctrl = {
+        "paused":            st.session_state.sim_paused,
+        "speed":             st.session_state.sim_speed,
+        "trigger_emergency": st.session_state.trigger_emergency,
+        "trigger_accident":  False,
+        "stop_accident":     True,
+        "blocked_lanes":     st.session_state.blocked_lanes,
     }
     try:
         with open(CONTROL_FILE, "w", encoding="utf-8") as f:
@@ -468,6 +548,59 @@ with st.sidebar:
 
 page = st.session_state.page
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Global Active Alerts (Accidents, Alarms, Roadblocks)
+# ─────────────────────────────────────────────────────────────────────────────
+acc_active = snap.get("accident_active", False)
+acc_rem    = snap.get("accident_remaining", 0)
+acc_dir    = snap.get("accident_direction")
+if acc_active or acc_rem > 0:
+    d_label = _DIR_FULL.get(acc_dir, str(acc_dir).upper()) if acc_dir else "INTERSECTION"
+    st.markdown(f"""
+    <div style="background:linear-gradient(135deg,#7f1d1d,#991b1b);border:2px solid #ef4444;border-radius:14px;padding:16px 22px;margin-bottom:18px;display:flex;align-items:center;gap:16px">
+      <div style="font-size:2.4rem">💥</div>
+      <div>
+        <div style="font-size:1.15rem;font-weight:800;color:#fff">IMMEDIATE ALERT: ACCIDENT DETECTED ON <span style="color:#fecaca">{d_label}</span> LANE</div>
+        <div style="font-size:.88rem;color:#fca5a5;margin-top:4px">
+          Automated Emergency Protocol active — collision obstruction detected. <b>{acc_rem}s remaining</b> until auto-clearance.
+        </div>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+    if st.button("⏹ Stop Accident", key="btn_stop_acc_banner", type="secondary"):
+        _stop_accident()
+        st.toast("Accident stopped!")
+        st.rerun()
+
+al_lane = snap.get("alarm_active_lane")
+al_rem  = snap.get("alarm_remaining", 0)
+if al_lane and al_rem > 0:
+    d_label = _DIR_FULL.get(al_lane, str(al_lane).upper())
+    st.markdown(f"""
+    <div style="background:linear-gradient(135deg,#713f12,#854d0e);border:2px solid #eab308;border-radius:14px;padding:14px 20px;margin-bottom:10px;display:flex;align-items:center;gap:14px">
+      <div style="font-size:2rem">📢</div>
+      <div>
+        <div style="font-size:1.08rem;font-weight:800;color:#fef08a">COMMAND ALARM ACTIVE ON {d_label} LANE ({al_rem}s remaining)</div>
+        <div style="font-size:.85rem;color:#fde047;margin-top:3px">Emergency broadcast triggered by command center operator. Caution advised.</div>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+    if (ROOT / "sound.mp3").exists():
+        _autoplay_audio(ROOT / "sound.mp3")
+    if st.button("⏹ Stop Alarm", key="btn_stop_alarm_banner", type="secondary"):
+        _stop_alarm()
+        st.toast("Alarm stopped!")
+        st.rerun()
+
+bl_dict = snap.get("blocked_lanes", {})
+blocked_list = [ _DIR_FULL.get(k, k.upper()) for k, v in bl_dict.items() if v ]
+if blocked_list:
+    st.markdown(f"""
+    <div style="background:linear-gradient(135deg,#450a0a,#7f1d1d);border:1px solid #b91c1c;border-radius:12px;padding:12px 18px;margin-bottom:18px;color:#fca5a5;font-size:.88rem">
+      <b>🚧 ROADBLOCK ACTIVE:</b> Traffic flow is blocked on: <b>{', '.join(blocked_list)}</b>
+    </div>
+    """, unsafe_allow_html=True)
+
 # ═════════════════════════════════════════════════════════════════════════════
 # PAGE 1 — OVERVIEW
 # ═════════════════════════════════════════════════════════════════════════════
@@ -605,31 +738,94 @@ elif page == "SimAnalytics":
 
     ca, cb = st.columns([5, 4])
     with ca:
-        sh("🧭 3D Junction Motion")
-        # lightweight 3D moving scatter to occupy the removed SVG space
-        n = min(36, max(8, int(snap.get("total_vehicles", 12))))
-        t_val = int(t or 0)
-        xs, ys, zs, cols = [], [], [], []
-        for i in range(n):
-            theta = (t_val * 0.12 + i * (2 * math.pi) / n)
-            r = 0.6 + 0.45 * math.sin(t_val * 0.08 + i)
-            x = r * math.cos(theta)
-            y = r * math.sin(theta)
-            z = 0.06 * math.sin(t_val * 0.18 + i)
-            xs.append(x); ys.append(y); zs.append(z)
-            cols.append(i % 4)
-        fig3 = go.Figure(go.Scatter3d(
-            x=xs, y=ys, z=zs, mode='markers',
-            marker=dict(size=6, color=cols, colorscale='Viridis', opacity=0.9)
-        ))
-        fig3.update_layout(
-            scene=dict(
-                xaxis=dict(visible=False), yaxis=dict(visible=False), zaxis=dict(visible=False),
-                bgcolor='rgba(0,0,0,0)'
-            ),
-            height=380, margin=dict(l=0, r=0, t=8, b=0)
+        sh("📡 Live Lane Queue Monitor")
+        # ── Build rolling per-lane queue history from session state ──────────
+        ht_arr  = st.session_state.history_time[-60:]   # last 60 data-points
+        hq_arr  = st.session_state.history_queue[-60:]  # avg queue (fallback)
+
+        # Per-lane waiting counts from current snapshot
+        waiting = snap.get("waiting_by_direction") or {d: 0 for d in _DIRS}
+        if not isinstance(waiting, dict): waiting = {d: 0 for d in _DIRS}
+
+        lane_colors = {"right": "#10b981", "down": "#38bdf8", "left": "#f59e0b", "up": "#a855f7"}
+        lane_names  = {"right": "West →",  "down": "North ↓", "left": "East ←",  "up": "South ↑"}
+
+        # If no history, generate a short stub so the chart has something
+        if not ht_arr:
+            ht_arr = list(range(0, 10))
+            hq_arr = [0] * 10
+
+        fig_q = go.Figure()
+
+        # ── Danger threshold band ─────────────────────────────────────────────
+        fig_q.add_hrect(y0=20, y1=50,
+                        fillcolor="rgba(239,68,68,0.06)", line_width=0,
+                        annotation_text="DANGER ZONE  (>20 veh → 30s green)",
+                        annotation_position="top right",
+                        annotation_font=dict(color="#ef4444", size=10))
+        fig_q.add_hline(y=20, line_dash="dot", line_color="#ef4444",
+                        line_width=1.2, opacity=0.5)
+        fig_q.add_hline(y=10, line_dash="dot", line_color="#f59e0b",
+                        line_width=1, opacity=0.35,
+                        annotation_text="caution", annotation_font_size=9,
+                        annotation_font_color="#f59e0b")
+
+        # ── One line per lane (rgba fill colors — hex+alpha is invalid in Plotly) ──
+        lane_fills = {
+            "right": "rgba(16,185,129,0.08)",
+            "down":  "rgba(56,189,248,0.08)",
+            "left":  "rgba(245,158,11,0.08)",
+            "up":    "rgba(168,85,247,0.08)",
+        }
+        total_w = sum(waiting.values()) or 1
+        for d in _DIRS:
+            cur_val = waiting.get(d, 0)
+            x_vals = list(ht_arr) + ([ht_arr[-1] + 1] if ht_arr else [1])
+            scale = (waiting.get(d, 0) / total_w) * 4 if total_w > 0 else 1
+            y_vals = [v * scale for v in list(hq_arr)] + [cur_val]
+
+            fig_q.add_trace(go.Scatter(
+                x=x_vals, y=y_vals,
+                mode="lines",
+                name=lane_names[d],
+                line=dict(color=lane_colors[d], width=2.5, shape="spline"),
+                fill="tozeroy",
+                fillcolor=lane_fills[d],
+            ))
+
+            # ── Endpoint circle (current value marker) ───────────────────────
+            fig_q.add_trace(go.Scatter(
+                x=[x_vals[-1]], y=[cur_val],
+                mode="markers+text",
+                marker=dict(color=lane_colors[d], size=11, line=dict(color="white", width=2)),
+                text=[f"{cur_val}"],
+                textposition="top center",
+                textfont=dict(color=lane_colors[d], size=11, family="monospace"),
+                showlegend=False,
+            ))
+
+        # ── Moving "NOW" cursor (vertical line at latest time) ───────────────
+        if ht_arr:
+            now_x = ht_arr[-1] + 1
+            fig_q.add_vline(x=now_x, line_color="rgba(255,255,255,0.25)",
+                            line_width=1.5, line_dash="dash",
+                            annotation_text="NOW", annotation_font_color="#94a3b8",
+                            annotation_font_size=10, annotation_position="top")
+
+        fig_q.update_layout(
+            title=dict(text="Vehicle Queue Depth — All Lanes (real-time)", font=dict(color="#e2e8f0", size=12, weight="bold")),
+            height=370,
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(13,18,39,0.7)",
+            font=dict(color="#94a3b8", family="Outfit", size=11),
+            margin=dict(l=44, r=16, t=44, b=36),
+            xaxis=dict(title="Sim time (s)", gridcolor="#12193a", linecolor="#1e2748", zeroline=False),
+            yaxis=dict(title="Waiting vehicles", gridcolor="#12193a", linecolor="#1e2748",
+                       zeroline=False, range=[0, max(30, (max(waiting.values()) if waiting else 0) + 5)]),
+            legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(size=11),
+                        orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
         )
-        st.plotly_chart(fig3, use_container_width=True)
+        st.plotly_chart(fig_q, use_container_width=True)
 
     with cb:
         sh("📊 Lane Breakdown")
@@ -918,6 +1114,22 @@ elif page == "Controls":
         with m3: st.metric("Vehicles", snap.get("total_vehicles",0))
         with m4: st.metric("Crossed", snap.get("total_crossed",0))
 
+        st.markdown("---")
+        sh("🚧 Lane Access Control (Block / Open Lanes)")
+        st.write("Block or open traffic flow for any individual approach lane. Blocked lanes display roadblocks in Pygame and stop vehicles at the stop line.")
+        l1, l2, l3, l4 = st.columns(4)
+        for idx, (dir_key, col) in enumerate(zip(_DIRS, [l1, l2, l3, l4])):
+            with col:
+                is_blk = st.session_state.blocked_lanes.get(dir_key, False)
+                st.markdown(f"**{_DIR_FULL[dir_key]}**")
+                status_html = '<span style="color:#ef4444;font-weight:700">🚧 BLOCKED</span>' if is_blk else '<span style="color:#10b981;font-weight:700">🟢 OPEN</span>'
+                st.markdown(f"Status: {status_html}", unsafe_allow_html=True)
+                if st.button("🚧 Block" if not is_blk else "🟢 Open", key=f"btn_block_{dir_key}", use_container_width=True):
+                    st.session_state.blocked_lanes[dir_key] = not is_blk
+                    _write_ctrl()
+                    st.toast(f"{_DIR_FULL[dir_key]} lane {'BLOCKED' if not is_blk else 'OPENED'}!")
+                    st.rerun()
+
     with c2:
         sh("🚨 Emergency Vehicle Inject")
         st.write("Spawn an emergency vehicle in a random lane. The AI will detect it, preempt the signal, and hold green until it clears.")
@@ -925,6 +1137,35 @@ elif page == "Controls":
             with st.spinner("Spawning EV…"):
                 _pulse_emergency()
                 st.toast("Emergency vehicle injected!")
+
+        st.markdown("---")
+        sh("📢 Send Alarm to Specific Lane")
+        st.write("Trigger an active warning siren / visual alarm indicator on a specific lane.")
+        alarm_dir = st.selectbox("Select Target Lane", _DIRS, format_func=lambda d: _DIR_FULL[d], key="sb_alarm")
+        ab1, ab2 = st.columns(2)
+        with ab1:
+            if st.button("📢 Trigger Alarm", use_container_width=True, type="primary"):
+                _send_alarm(alarm_dir)
+                st.toast(f"📢 Alarm broadcast to {_DIR_FULL[alarm_dir]} lane!", icon="🚨")
+        with ab2:
+            if st.button("⏹ Stop Alarm", use_container_width=True, type="secondary"):
+                _stop_alarm()
+                st.toast("⏹ Alarm stopped!")
+                st.rerun()
+
+        st.markdown("---")
+        sh("💥 Accident Simulation (North Lane — 45s)")
+        st.write("Trigger a 45s collision event directly on the North lane approach road, or stop an active accident immediately.")
+        ac1, ac2 = st.columns(2)
+        with ac1:
+            if st.button("💥 Trigger Accident (North Lane)", use_container_width=True, type="primary"):
+                _trigger_accident()
+                st.toast("💥 Accident triggered on North lane!", icon="🚨")
+        with ac2:
+            if st.button("⏹ Stop Accident", use_container_width=True, type="secondary"):
+                _stop_accident()
+                st.toast("⏹ Accident cleared!")
+                st.rerun()
 
         st.markdown("---")
         sh("📥 Export Session Data")

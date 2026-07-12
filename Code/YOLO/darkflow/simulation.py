@@ -129,6 +129,7 @@ def pushStatus(msg: str):
 ROOT          = Path(__file__).resolve().parent
 STATE_FILE    = ROOT / "dashboard_state.json"
 CONTROL_FILE  = ROOT / "dashboard_control.json"
+ALARM_MP3     = ROOT / "sound.mp3"
 ALARM_WAV     = ROOT / "images" / "alarm.wav"
 
 dashboard_enabled = False
@@ -167,9 +168,13 @@ accident_count      = 0
 accident_active     = False
 accident_end_time   = 0.0
 ACCIDENT_INTERVAL   = 120   # seconds between auto-triggered accidents
-ACCIDENT_DURATION   = 15    # seconds the crash scene is shown
+ACCIDENT_DURATION   = 45    # seconds the crash scene is shown
 accident_direction  = None  # which lane the crash is in
 accident_position   = (0, 0)
+
+blocked_lanes       = {'right': False, 'down': False, 'left': False, 'up': False}
+alarm_active_lane   = None
+alarm_end_time      = 0.0
 
 # Spark particles list: each = [x, y, vx, vy, age, max_age]
 accident_sparks = []
@@ -201,6 +206,10 @@ signalFont = titleFont = nameFont = uiFont = logFont = countFont = countTitleFon
 
 # Alarm sound object (pygame.mixer.Sound)
 alarmSound = None
+
+# Crash car sprites — loaded inside main() after pygame.init()
+_crash_car_orig  = None
+_crash_car_orig2 = None
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Argument parsing & dashboard setup
@@ -248,6 +257,8 @@ def safe_write_json(path, data):
 def load_controls():
     """Read dashboard_control.json and apply any commands from the Streamlit UI."""
     global sim_speed, sim_paused, trigger_emergency, trigger_accident
+    global blocked_lanes, alarm_active_lane, alarm_end_time
+    global accident_active, accident_end_time, accident_direction, accident_position, accident_count
     if not dashboard_enabled or not CONTROL_FILE.exists():
         return
     try:
@@ -258,6 +269,13 @@ def load_controls():
     sim_paused = bool(ctrl.get("paused", False))
     sim_speed  = max(0.1, float(ctrl.get("speed", 1.0)))
 
+    # Blocked lanes
+    bl = ctrl.get("blocked_lanes")
+    if isinstance(bl, dict):
+        for k in blocked_lanes:
+            blocked_lanes[k] = bool(bl.get(k, False))
+
+    # Trigger emergency vehicle
     if ctrl.get("trigger_emergency", False) and not trigger_emergency:
         trigger_emergency = True
         dn = random.randint(0, noOfSignals - 1)
@@ -265,6 +283,57 @@ def load_controls():
         ev = Vehicle(ln, 'ambulance', dn, directionNumbers[dn], 0, is_emergency=True)
         emergencyVehicles.append(ev)
         requestEmergencyPreempt(dn, ev)
+
+    # Stop alarm
+    if ctrl.get("stop_alarm", False):
+        if alarm_active_lane is not None:
+            alarm_active_lane = None
+            alarm_end_time = 0
+            if alarmSound:
+                try: alarmSound.stop()
+                except Exception: pass
+            pushStatus("⏹ COMMAND ALARM stopped by operator.")
+
+    # Trigger alarm on specific lane
+    if ctrl.get("trigger_alarm", False) and not ctrl.get("stop_alarm", False):
+        al_lane = ctrl.get("alarm_lane", "right")
+        if alarm_active_lane != al_lane or time.time() >= alarm_end_time:
+            alarm_active_lane = al_lane
+            alarm_end_time = time.time() + 30
+            pushStatus(f"📢 COMMAND ALARM triggered on {al_lane.upper()} lane!")
+            if alarmSound:
+                try:
+                    alarmSound.stop()
+                    alarmSound.play(-1)
+                except Exception:
+                    pass
+
+    # Stop accident command
+    if ctrl.get("stop_accident", False):
+        if accident_active:
+            with accident_lock:
+                accident_active = False
+                accident_direction = None
+                accident_position = (0, 0)
+                accident_end_time = 0
+            pushStatus("⏹ COMMAND ACCIDENT stopped/cleared by operator.")
+
+    # Manual accident trigger from UI (defaults to North lane road 'down')
+    if ctrl.get("trigger_accident", False) and not ctrl.get("stop_accident", False) and not accident_active:
+        dir_name = "down"  # North lane approach road
+        crash_positions = {
+            'down':  (727, 260),  # North lane road (directly in path of southbound cars)
+            'right': (490, 370),  # West lane road
+            'left':  (890, 466),  # East lane road
+            'up':    (627, 610),  # South lane road
+        }
+        with accident_lock:
+            accident_active = True
+            accident_end_time = time.time() + ACCIDENT_DURATION
+            accident_direction = dir_name
+            accident_position = crash_positions.get(dir_name, (727, 260))
+            accident_count += 1
+        pushStatus(f"💥 ACCIDENT DETECTED on NORTH LANE ({dir_name.upper()}) road! 45s clearance timer started.")
 
     if ctrl.get("save_model", False):
         pushStatus("Dashboard: model save requested (simulated).")
@@ -401,7 +470,9 @@ def update_state():
             "live_signal_states": {d: sig["state"] for d, sig in zip(directionNumbers.values(), state_signals)},
         }
 
-        accident_remaining = 0
+        now = time.time()
+        accident_remaining = max(0, int(accident_end_time - now)) if accident_active else 0
+        alarm_remaining = max(0, int(alarm_end_time - now)) if (now < alarm_end_time and alarm_active_lane) else 0
 
         state = {
             "time_elapsed": timeElapsed,   "sim_time": simTime,
@@ -416,6 +487,13 @@ def update_state():
             "total_vehicles": total_vehicles,
             "emergency_active":    preemptFlag,
             "emergency_direction": directionNumbers.get(preemptDirection) if preemptDirection is not None else None,
+            "accident_active":     accident_active,
+            "accident_direction":  accident_direction,
+            "accident_remaining":  accident_remaining,
+            "accident_count":      accident_count,
+            "blocked_lanes":       blocked_lanes,
+            "alarm_active_lane":   alarm_active_lane if alarm_remaining > 0 else None,
+            "alarm_remaining":     alarm_remaining,
             "ai_model": {
                 "name": "Adaptive Traffic Density Control",
                 "task": "Green time optimization via vehicle queue detection",
@@ -589,6 +667,7 @@ class Vehicle(pygame.sprite.Sprite):
 
     def move(self):
         d = self.direction
+        allowed = (not blocked_lanes.get(d, False)) and not (accident_active and accident_direction == d)
         if d == 'right':
             if self.crossed == 0 and self.x + self.currentImage.get_rect().width > stopLines[d]:
                 self.crossed = 1
@@ -596,7 +675,7 @@ class Vehicle(pygame.sprite.Sprite):
             if self.willTurn == 1:
                 if self.crossed == 0 or self.x + self.currentImage.get_rect().width < mid[d]['x']:
                     if ((self.x + self.currentImage.get_rect().width <= self.stop
-                         or (currentGreen == 0 and currentYellow == 0)
+                         or (currentGreen == 0 and currentYellow == 0 and allowed)
                          or self.crossed == 1)
                             and (self.index == 0
                                  or self.x + self.currentImage.get_rect().width < vehicles[d][self.lane][self.index - 1].x - gap2
@@ -617,7 +696,7 @@ class Vehicle(pygame.sprite.Sprite):
             else:
                 if ((self.x + self.currentImage.get_rect().width <= self.stop
                      or self.crossed == 1
-                     or (currentGreen == 0 and currentYellow == 0))
+                     or (currentGreen == 0 and currentYellow == 0 and allowed))
                         and (self.index == 0
                              or self.x + self.currentImage.get_rect().width < vehicles[d][self.lane][self.index - 1].x - gap2
                              or vehicles[d][self.lane][self.index - 1].turned == 1)):
@@ -630,7 +709,7 @@ class Vehicle(pygame.sprite.Sprite):
             if self.willTurn == 1:
                 if self.crossed == 0 or self.y + self.currentImage.get_rect().height < mid[d]['y']:
                     if ((self.y + self.currentImage.get_rect().height <= self.stop
-                         or (currentGreen == 1 and currentYellow == 0)
+                         or (currentGreen == 1 and currentYellow == 0 and allowed)
                          or self.crossed == 1)
                             and (self.index == 0
                                  or self.y + self.currentImage.get_rect().height < vehicles[d][self.lane][self.index - 1].y - gap2
@@ -651,7 +730,7 @@ class Vehicle(pygame.sprite.Sprite):
             else:
                 if ((self.y + self.currentImage.get_rect().height <= self.stop
                      or self.crossed == 1
-                     or (currentGreen == 1 and currentYellow == 0))
+                     or (currentGreen == 1 and currentYellow == 0 and allowed))
                         and (self.index == 0
                              or self.y + self.currentImage.get_rect().height < vehicles[d][self.lane][self.index - 1].y - gap2
                              or vehicles[d][self.lane][self.index - 1].turned == 1)):
@@ -664,7 +743,7 @@ class Vehicle(pygame.sprite.Sprite):
             if self.willTurn == 1:
                 if self.crossed == 0 or self.x > mid[d]['x']:
                     if ((self.x >= self.stop
-                         or (currentGreen == 2 and currentYellow == 0)
+                         or (currentGreen == 2 and currentYellow == 0 and allowed)
                          or self.crossed == 1)
                             and (self.index == 0
                                  or self.x > vehicles[d][self.lane][self.index - 1].x + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().width + gap2
@@ -685,7 +764,7 @@ class Vehicle(pygame.sprite.Sprite):
             else:
                 if ((self.x >= self.stop
                      or self.crossed == 1
-                     or (currentGreen == 2 and currentYellow == 0))
+                     or (currentGreen == 2 and currentYellow == 0 and allowed))
                         and (self.index == 0
                              or self.x > vehicles[d][self.lane][self.index - 1].x + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().width + gap2
                              or vehicles[d][self.lane][self.index - 1].turned == 1)):
@@ -698,7 +777,7 @@ class Vehicle(pygame.sprite.Sprite):
             if self.willTurn == 1:
                 if self.crossed == 0 or self.y > mid[d]['y']:
                     if ((self.y >= self.stop
-                         or (currentGreen == 3 and currentYellow == 0)
+                         or (currentGreen == 3 and currentYellow == 0 and allowed)
                          or self.crossed == 1)
                             and (self.index == 0
                                  or self.y > vehicles[d][self.lane][self.index - 1].y + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().height + gap2
@@ -719,7 +798,7 @@ class Vehicle(pygame.sprite.Sprite):
             else:
                 if ((self.y >= self.stop
                      or self.crossed == 1
-                     or (currentGreen == 3 and currentYellow == 0))
+                     or (currentGreen == 3 and currentYellow == 0 and allowed))
                         and (self.index == 0
                              or self.y > vehicles[d][self.lane][self.index - 1].y + vehicles[d][self.lane][self.index - 1].currentImage.get_rect().height + gap2
                              or vehicles[d][self.lane][self.index - 1].turned == 1)):
@@ -929,7 +1008,8 @@ def simulationTime():
             print(f"Total vehicles passed : {total}")
             print(f"Total time            : {timeElapsed}s")
             print(f"Vehicles/sec          : {total / timeElapsed:.3f}")
-            os._exit(0)
+            # ── Do NOT exit — keep simulation running indefinitely ──────────
+            pushStatus("Simulation time reached — continuing in open-ended mode.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1054,84 +1134,185 @@ def renderAmbulances(screen: pygame.Surface):
 
 
 def renderAccident(screen: pygame.Surface):
-    """Render the crash: two real car sprites rotating into each other + sparks."""
+    """Render the crash: two real car sprites clashing + sparks + red outline box."""
     if not accident_active or accident_position == (0, 0):
         return
 
     cx, cy = accident_position
     now    = time.time()
     flash  = int(now * 6) % 2 == 0
-    elapsed_frac = 1.0 - max(0.0, accident_end_time - now) / ACCIDENT_DURATION
+    elapsed_frac = 1.0 - max(0.0, accident_end_time - now) / max(ACCIDENT_DURATION, 1)
+    overlap = int(elapsed_frac * 20)   # cars crunch into each other over time
 
-    # ── Two real car sprites at crash angles ────────────────────────────────
-    # Car 1 (red-tinted) skids from the left at ~20°
-    # Car 2 (blue-tinted) comes from a perpendicular angle at ~-60°
-    # The overlap grows slightly over time to simulate the impact moment.
-    overlap = int(elapsed_frac * 18)   # cars crunch into each other over time
+    # ── Red warning box (drawn FIRST so cars appear on top) ────────────────
+    bw, bh = 260, 140
+    box_rect = pygame.Rect(cx - bw // 2, cy - bh // 2, bw, bh)
+    box_surf = pygame.Surface((bw, bh), pygame.SRCALPHA)
+    box_surf.fill((200, 0, 0, 80 if flash else 45))
+    screen.blit(box_surf, box_rect.topleft)
+    pygame.draw.rect(screen, (255, 30, 30) if flash else (220, 0, 0),
+                     box_rect, 3, border_radius=8)
 
-    def _blit_car(img, cx, cy, angle_deg, tint_color):
-        """Rotate `img` by angle_deg, apply tint, blit centred at (cx, cy)."""
-        if img is None:
-            return
-        rotated = pygame.transform.rotate(img, angle_deg)
-        # Apply a colour tint to distinguish the two vehicles
-        tint = pygame.Surface(rotated.get_size(), pygame.SRCALPHA)
-        tint.fill((*tint_color, 140))
-        blended = rotated.copy()
-        blended.blit(tint, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
-        rx = cx - blended.get_width()  // 2
-        ry = cy - blended.get_height() // 2
-        screen.blit(blended, (rx, ry))
+    # ── Two car sprites (or coloured rectangles as fallback) ────────────────
+    def _blit_car(img, car_cx, car_cy, angle_deg, tint_color, fallback_color):
+        try:
+            if img is not None:
+                rotated = pygame.transform.rotate(img, angle_deg)
+                tint = pygame.Surface(rotated.get_size(), pygame.SRCALPHA)
+                tint.fill((*tint_color, 130))
+                blended = rotated.copy()
+                blended.blit(tint, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+                rx = car_cx - blended.get_width()  // 2
+                ry = car_cy - blended.get_height() // 2
+                screen.blit(blended, (rx, ry))
+                return
+        except Exception:
+            pass
+        # Fallback: draw a simple rectangle car shape
+        fw, fh = 44, 22
+        fr = pygame.Rect(car_cx - fw // 2, car_cy - fh // 2, fw, fh)
+        pygame.draw.rect(screen, fallback_color, fr, border_radius=4)
+        pygame.draw.rect(screen, (255, 255, 255), fr, 1, border_radius=4)
 
-    # car 1 — coming from the left, angled 20°
-    _blit_car(_crash_car_orig,  cx - 22 + overlap, cy - 6,   20,  (255,  80,  80))
-    # car 2 — coming from the right/top, angled -150° (head-on)
-    _blit_car(_crash_car_orig2, cx + 22 - overlap, cy + 6,  160,  ( 80, 140, 255))
+    _blit_car(_crash_car_orig,  cx - 24 + overlap, cy - 8,   25,  (255, 80, 80),  (200, 60, 60))
+    _blit_car(_crash_car_orig2, cx + 24 - overlap, cy + 8,  160,  (80, 140, 255), (60, 80, 200))
 
-    # ── Impact flash circle at contact point ───────────────────────────────
-    if elapsed_frac < 0.35:
-        flash_r = int(18 * (1 - elapsed_frac / 0.35))
+    # ── Impact flash circle ─────────────────────────────────────────────────
+    if elapsed_frac < 0.4:
+        flash_r = int(22 * (1 - elapsed_frac / 0.4))
         flash_col = (255, 220, 60) if flash else (255, 120, 0)
         pygame.draw.circle(screen, flash_col, (cx, cy), flash_r)
 
-    # ── Red warning box ────────────────────────────────────────────────────
-    bw, bh = 190, 72
-    box_surf = pygame.Surface((bw, bh), pygame.SRCALPHA)
-    box_surf.fill((200, 0, 0, 80 if flash else 35))
-    screen.blit(box_surf, (cx - bw // 2, cy - bh // 2 - 14))
-    pygame.draw.rect(screen, (255, 0, 0) if flash else (140, 0, 0),
-                     (cx - bw//2, cy - bh//2 - 14, bw, bh), 2, border_radius=6)
-
     # ── Labels ─────────────────────────────────────────────────────────────
-    lbl = titleFont.render("ACCIDENT DETECTED", True, (255, 230, 40))
-    screen.blit(lbl, (cx - lbl.get_width() // 2, cy - bh // 2 - 12))
-    rem = max(0, int(accident_end_time - now))
-    sub = uiFont.render(f"AI ALERT — clears in {rem}s", True, (255, 255, 255))
-    screen.blit(sub, (cx - sub.get_width() // 2, cy + bh // 2 - 22))
+    try:
+        lbl = titleFont.render("ACCIDENT DETECTED", True, (255, 230, 40))
+        screen.blit(lbl, (cx - lbl.get_width() // 2, cy - bh // 2 - 14))
+        rem = max(0, int(accident_end_time - now))
+        sub = uiFont.render(f"AI ALERT — clears in {rem}s", True, (255, 255, 255))
+        screen.blit(sub, (cx - sub.get_width() // 2, cy + bh // 2 - 2))
+    except Exception:
+        pass
 
     # ── Sparks / debris ────────────────────────────────────────────────────
-    with accident_lock:
-        to_remove = []
-        for s in accident_sparks:
-            s[0] += s[2]
-            s[1] += s[3]
-            s[3] += 0.18          # gravity
-            s[2] *= 0.90          # air friction
-            s[4] += 1             # age
-            if s[4] >= s[5]:
-                to_remove.append(s)
-                continue
-            frac = s[4] / s[5]
-            r = max(1, int(4 * (1 - frac)))
-            # Orange-yellow sparks fade to dark red
-            col = (255, max(0, int(200 * (1 - frac))), 0)
-            try:
+    try:
+        with accident_lock:
+            to_remove = []
+            for s in list(accident_sparks):   # iterate a copy to be safe
+                s[0] += s[2]
+                s[1] += s[3]
+                s[3] += 0.18
+                s[2] *= 0.90
+                s[4] += 1
+                if s[4] >= s[5]:
+                    to_remove.append(s)
+                    continue
+                frac = s[4] / s[5]
+                r = max(1, int(4 * (1 - frac)))
+                col = (255, max(0, int(200 * (1 - frac))), 0)
                 pygame.draw.circle(screen, col, (int(s[0]), int(s[1])), r)
-            except Exception:
-                pass
-        for s in to_remove:
-            if s in accident_sparks:
-                accident_sparks.remove(s)
+            for s in to_remove:
+                if s in accident_sparks:
+                    accident_sparks.remove(s)
+    except Exception:
+        pass
+
+
+def generateAccidents():
+    """Thread: trigger an accident every 150 seconds, lasting 45 seconds."""
+    global accident_active, accident_end_time, accident_direction, accident_position, accident_count
+    crash_positions = {
+        'down':  (727, 260),  # North lane road
+        'right': (490, 370),  # West lane road
+        'left':  (890, 466),  # East lane road
+        'up':    (627, 610),  # South lane road
+    }
+    while True:
+        time.sleep(150)
+        # Pick North lane ('down') or busiest lane directly on the road
+        waiting_counts = {d: count_all_waiting(d) for d in directionNumbers.values()}
+        dir_name = max(waiting_counts, key=waiting_counts.get)
+        with accident_lock:
+            accident_active = True
+            accident_end_time = time.time() + ACCIDENT_DURATION
+            accident_direction = dir_name
+            accident_position = crash_positions.get(dir_name, (727, 260))
+            accident_count += 1
+        pushStatus(f"💥 ACCIDENT in {dir_name.upper()} lane ({waiting_counts[dir_name]} vehicles waiting)! 45s alert sent to dashboard.")
+        update_state()
+        time.sleep(ACCIDENT_DURATION)
+        with accident_lock:
+            accident_active = False
+            accident_direction = None
+        pushStatus(f"✅ Accident cleared in {dir_name.upper()} lane. Normal flow resumed.")
+        update_state()
+
+
+def renderRoadblocks(screen: pygame.Surface):
+    pos_map = {
+        'right': (460, 310),
+        'down': (640, 210),
+        'left': (780, 470),
+        'up': (640, 560),
+    }
+    for d, blocked in blocked_lanes.items():
+        if blocked:
+            px, py = pos_map.get(d, (600, 400))
+            bw, bh = 130, 32
+            rect = pygame.Rect(px, py, bw, bh)
+            pygame.draw.rect(screen, (185, 28, 28), rect, border_radius=6)
+            pygame.draw.rect(screen, (255, 255, 255), rect, width=2, border_radius=6)
+            txt = uiFont.render("🚧 BLOCKED", True, (255, 255, 255))
+            screen.blit(txt, (px + (bw - txt.get_width()) // 2, py + 8))
+
+
+def renderAlarm(screen: pygame.Surface):
+    global alarm_active_lane
+    now = time.time()
+    if now >= alarm_end_time or not alarm_active_lane:
+        if alarm_active_lane:
+            alarm_active_lane = None
+            if alarmSound:
+                try: alarmSound.stop()
+                except Exception: pass
+        return
+
+    flash = int(now * 4) % 2 == 0
+    rem = max(0, int(alarm_end_time - now))
+
+    # ── On-road banner near the alarm lane ─────────────────────────────────
+    road_pos = {
+        'right': (390, 255),
+        'down':  (625, 145),
+        'left':  (740, 395),
+        'up':    (550, 615),
+    }
+    px, py = road_pos.get(alarm_active_lane, (600, 400))
+    bw, bh = 220, 46
+    rect = pygame.Rect(px, py, bw, bh)
+    fill_col = (234, 179, 8) if flash else (180, 130, 0)
+    box_surf = pygame.Surface((bw, bh), pygame.SRCALPHA)
+    box_surf.fill((*fill_col, 210))
+    screen.blit(box_surf, rect.topleft)
+    pygame.draw.rect(screen, (255, 220, 0) if flash else (200, 160, 0),
+                     rect, 3, border_radius=8)
+    lane_label = alarm_active_lane.upper()
+    txt1 = nameFont.render(f"ALARM: {lane_label} LANE", True, (0, 0, 0))
+    txt2 = uiFont.render(f"{rem}s remaining", True, (30, 20, 0))
+    screen.blit(txt1, (px + (bw - txt1.get_width()) // 2, py + 5))
+    screen.blit(txt2, (px + (bw - txt2.get_width()) // 2, py + 26))
+
+    # ── Sidebar alarm strip (drawn over the sidebar panel) ──────────────────
+    panelX = roadWidth
+    pw = dashWidth
+    strip_y = screenHeight - 90
+    strip_col = (200, 140, 0) if flash else (140, 90, 0)
+    pygame.draw.rect(screen, strip_col, (panelX + 8, strip_y, pw - 16, 80), border_radius=8)
+    pygame.draw.rect(screen, (255, 220, 0) if flash else (200, 160, 0),
+                     (panelX + 8, strip_y, pw - 16, 80), 2, border_radius=8)
+    icon = titleFont.render("ALARM ACTIVE", True, (255, 240, 180))
+    lane_txt = nameFont.render(f"Lane: {lane_label}  ({rem}s)", True, (255, 255, 255))
+    screen.blit(icon,     (panelX + (pw - icon.get_width()) // 2,     strip_y + 10))
+    screen.blit(lane_txt, (panelX + (pw - lane_txt.get_width()) // 2, strip_y + 42))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1157,13 +1338,27 @@ def main():
     countFont      = pygame.font.Font(None, 21)
     countTitleFont = pygame.font.Font(None, 19)
 
-    # Alarm sound
-    if ALARM_WAV.exists():
+    # Alarm sound (prefer sound.mp3)
+    snd_path = ALARM_MP3 if ALARM_MP3.exists() else ALARM_WAV
+    if snd_path.exists():
         try:
-            alarmSound = pygame.mixer.Sound(str(ALARM_WAV))
+            alarmSound = pygame.mixer.Sound(str(snd_path))
             alarmSound.set_volume(0.8)
         except Exception as e:
-            print(f"Could not load alarm: {e}")
+            print(f"Could not load alarm sound: {e}")
+
+    # Load crash car sprites for accident rendering
+    global _crash_car_orig, _crash_car_orig2
+    for _car_dir in ('right', 'down', 'left', 'up'):
+        _car_path = Path(f'images/{_car_dir}/car.png')
+        if _car_path.exists():
+            try:
+                _crash_car_orig  = pygame.image.load(str(_car_path)).convert_alpha()
+                _crash_car_orig2 = pygame.image.load(str(_car_path)).convert_alpha()
+                break
+            except Exception as _e:
+                print(f"Could not load crash car sprite from {_car_path}: {_e}")
+    # If no car image found, leave as None — renderAccident uses rect fallback
 
     # Threads
     for name, target in [
@@ -1171,6 +1366,7 @@ def main():
         ("initialization",        initialize),
         ("generateVehicles",      generateVehicles),
         ("generateEmergency",     generateEmergencyVehicles),
+        ("generateAccidents",     generateAccidents),
     ]:
         t = threading.Thread(name=name, target=target, daemon=True)
         t.start()
@@ -1229,6 +1425,9 @@ def main():
         if not headless:
             # Ambulance border highlight
             renderAmbulances(screen)
+            renderAccident(screen)
+            renderRoadblocks(screen)
+            renderAlarm(screen)
             # Sidebar
             renderDashboard(screen)
             # Count badges

@@ -1,1 +1,1 @@
-{"paused": false, "speed": 1.0, "trigger_emergency": false, "trigger_accident": false, "save_model": false, "load_model": false}
+{"paused": false, "speed": 1.0, "trigger_emergency": false, "trigger_accident": false, "blocked_lanes": {"right": false, "down": false, "left": false, "up": false}, "save_model": false, "load_model": false}
