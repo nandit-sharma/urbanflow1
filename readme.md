@@ -1,3 +1,11 @@
+## Acknowledgements
+
+This project is based on the original UrbanFlow project by Mihir Gandhi,
+licensed under the Apache License 2.0.
+
+This repository contains significant modifications and new features by
+Nandit Sharma.
+
 <p align="center">
  <img height=200px src="./traffic-signal.jpg" alt="Traffic Signal Timer">
 </p>
